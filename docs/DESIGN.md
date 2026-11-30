@@ -2,7 +2,7 @@
 
 > 老人便捷媒体播放器：连电视、极简物理按键
 >
-> 更新 2026-11-22 ｜ 当前版本 1.1.3 ｜ 状态：阶段 1–8 主体已落地（阶段 8 为开机页、换库过渡页、半透明单向翻页、400ms 防抖；1.1.2 调整开机页版式，1.1.3 修开机页退场计时与开机等待网络）；未完成/未确认项见 §10 现状表与 §9 风险清单
+> 更新 2026-11-30 ｜ 当前版本 1.1.4 ｜ 状态：阶段 1–8 主体已落地（阶段 8 为开机页、换库过渡页、半透明单向翻页、400ms 防抖；1.1.2 调整开机页版式，1.1.3 修开机页退场计时与开机等待网络，1.1.4 修同批 SMB 失败把开机页顶掉）；未完成/未确认项见 §10 现状表与 §9 风险清单
 
 ## 速览
 
@@ -189,8 +189,11 @@ SMB 文件 (smbj) → 实现 readAt() → IMediaDataSource → IjkMediaPlayer
   **页面首次真正绘制**（`BootScreen.dispatchDraw`）算起，不是从 `show()` 调用算起 ——
   冷启动时 onCreate 到窗口出画可能差好几秒，按调用时刻计会让用户看到的动画明显短于 5 秒；
 - **会自动重试的失败先留在开机页**：连不上 NAS / 列目录超时这类失败在状态行里写原因、
-  继续重试，连续 3 次仍失败才让位给故障页；不会重试的失败（片源损坏、密码不对）照旧
-  立刻让位 —— 错误不能被教程盖住，但「正在自动重试」不是最终错误；
+  继续重试；**同一批失败（5 秒内列库/列剧/列集同时超时）只算一批**，累计 3 批仍失败才
+  让位给故障页。真要露故障页时还会先等 5 秒首帧（BOOT_FAULT_GRACE_MS）：长时间休眠的
+  NAS 刚醒时，失败后 1~3 秒画面就出来了，立刻切页只会闪一下「打不开」；
+- 不会自动重试的失败（片源损坏、没有可播放内容）也先压 5 秒，给自动跳集/换源留时间；
+  仍没有画面才交给故障页 —— 原因始终写在开机页状态行里，不会被教程盖住；
 - **开机先等网络**：电视刚上电时网络可能比应用晚就绪，没连上网络时页面显示
   「正在等待网络连接…」，每 500ms 问一次，网络一好立刻起播；这段时间不去连 NAS、
   也不报「连接超时」；最多待到 90 秒（超时把当前原因交给故障页，不留黑屏）；
@@ -207,7 +210,7 @@ SMB 文件 (smbj) → 实现 readAt() → IMediaDataSource → IjkMediaPlayer
 > 电视冷启动时窗口出画晚，5 秒预算在页面露面之前就走掉一截（实测反馈「动画大概
 > 2 秒就没了」）。1.1.3 改为首次 `dispatchDraw` 起算，保证用户看到完整的 5 秒。
 
-**视图层级与故障优先**（从下到上）：视频 < 配置页 < 切换过渡层 < 天气浮层 < 提示条 < 故障页 < 开机页 < 诊断页。`showFault` 显式收起天气浮层、提示条、过渡层；故障页在浮层/提示条之上，不会只被遮住一半；开机页在故障页之上，故障时 350ms 淡出让位。
+**视图层级与故障优先**（从下到上）：视频 < 配置页 < 切换过渡层 < 天气浮层 < 提示条 < 故障页 < 开机页 < 诊断页。`showFault` 显式收起天气浮层、提示条、过渡层；故障页在浮层/提示条之上，不会只被遮住一半；开机页在故障页之上，故障页要露出来时开机页先 350ms 淡出。
 
 **防泄漏硬要求**：`onDestroy` 中依次释放 `IjkMediaPlayer.release()`、TTS 解绑后 `shutdown()`、`Handler.removeCallbacksAndMessages(null)`、协程 `cancel()`、关闭 SMB 流与配置页 `ServerSocket`。
 
@@ -860,7 +863,7 @@ ffmpeg 3.4 本有一条回退（`rtspdec.c`：`ret == AVERROR(ETIMEDOUT) && !rt-
   「直播断流后画面永远冻着」一条。
 
 回归防线：`PlaybackModeTest` 钉住协议识别、认不出时退回 HTTP 老行为、
-以及各档参数的大小关系（单测 290 项全过，含 `LiveStallTest` 的断流判据与 `DecodeStartupTest` 的硬解起播判据）。
+以及各档参数的大小关系（单测 293 项全过，含 `LiveStallTest` 的断流判据与 `DecodeStartupTest` 的硬解起播判据）。
 
 #### 「没声音」有两个完全不同的根因，现象一模一样
 
@@ -1400,7 +1403,7 @@ Android 5.1 的 ACodec 完整支持这条路（`ACodec.cpp#1315/#2127`，此时�
 | 5 | 故障页与重试、开机自启、`CATEGORY_HOME`、正式 APK | 故障页/重试/开机自启已写；正式 APK 已出（1.1.2）；**主屏抢占仍要在长虹系统上试** |
 | **6** | **格式兼容性实测 → 发现内核缺 AC-3/MP2 解码器** | ✅ 已解决：自编内核含 AC-3/E-AC-3/MP2/DTS，`Ac3AudioTest` 实测出声 |
 | **7** | **真机复现「极慢 + 没声音」→ 打开 MediaCodec 硬解 + 软解兜底** | ✅ 已改完（风险 9）；4K HEVC 受芯片解码能力限制，结论见风险 24 |
-| **8** | **冷启动开机页、换库过渡页、半透明单向翻页、400ms 防抖** | ✅ 1.1.3 已实现；开机页 1.1.2 改为左侧遥控器 + 右侧三行提示，1.1.3 修最短展示计时、开机等网络、瞬时故障不顶掉页面；真机观感待确认 |
+| **8** | **冷启动开机页、换库过渡页、半透明单向翻页、400ms 防抖** | ✅ 1.1.4 已实现；开机页 1.1.2 改为左侧遥控器 + 右侧三行提示，1.1.3 修最短展示计时、开机等网络，1.1.4 修同批 SMB 失败计数与故障页闪屏；真机观感待确认 |
 
 ### 阶段 1 的验证结果（可复现）
 
@@ -1449,7 +1452,7 @@ Android 5.1 的 ACodec 完整支持这条路（`ACodec.cpp#1315/#2127`，此时�
 | R8 两个坑 | ①`net.engio.mbassy` 被写成 `net.engio.mbassador`（keep 规则等于没写，debug 包不压缩所以一直没症状）；②`javax.el.**` / `org.ietf.jgss.**` 是 Java SE 专有依赖，必须 `-dontwarn`，否则 R8 直接失败。**开 R8 的价值一半在这里** —— 它把「装上能开、一连 NAS 就崩」这类问题提到了构建期 |
 | 依赖 | **ijkplayer 用自己编的内核**（`app/libs/ijkplayer-full-0.8.8.aar`，含 AC-3/MP2/DTS）；AAR 不入库，重建见 `app/libs/README.md` 与 `scripts/build-ijkplayer.sh` |
 | 模拟器 | AVD `firefly_tv` = `system-images;android-22;android-tv;x86`（Android TV 5.1.1，与目标电视同版本，自带遥控器面板） |
-| 测试 | `.\build.ps1 testDebugUnitTest`（**290 项**）/ `.\build.ps1 connectedDebugAndroidTest`（**60 项**，含对真实 NAS、真实直播源与天气接口的联调；未配 `local.properties` 时自动跳过） |
+| 测试 | `.\build.ps1 testDebugUnitTest`（**293 项**）/ `.\build.ps1 connectedDebugAndroidTest`（**60 项**，含对真实 NAS、真实直播源与天气接口的联调；未配 `local.properties` 时自动跳过） |
 | 内核重建 | `scripts/build-ijkplayer.sh` → `collect-ijkplayer.sh` → `pack-ijkplayer-aar.sh`（需 Linux/WSL，见 `app/libs/README.md`） |
 | 解码器校验 | `scripts/verify-ijkplayer-decoders.sh <so 目录>`：逐 ABI 用 `nm` 读符号表。**别用 `strings`**，那个符号不一定以裸字符串出现，会误报「没有」 |
 | 格式实测 | `connectedDebugAndroidTest -Pandroid.testInstrumentationRunnerArguments.class=com.firefly.tv.player.FormatMatrixTest`，结果看 `adb logcat -s FireflyFormat` |
