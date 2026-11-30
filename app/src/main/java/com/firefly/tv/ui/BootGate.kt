@@ -8,8 +8,9 @@ package com.firefly.tv.ui
  *
  *  - 画面已经出来 → 该走了，但**至少要待够 [MIN_SHOW_MS]**，否则三个按键的说明
  *    还没轮完一遍就闪过去了；
- *  - 故障页已经写着原因 → **立刻走**。把「连不上 NAS」藏在开机页下面是最坏的情况：
- *    用户看到的是「正在唤醒硬盘」，实际原因是密码错了或网络断了；
+ *  - 故障页已经写着原因 → 走，但**正在自动重试的失败先压在开机页上**（按批计数，
+ *    最多 3 批；真要露故障页还会先等 5 秒首帧）。把「连不上 NAS」藏起来是最坏的情况，
+ *    所以原因始终写在页面状态行里；
  *  - 一直什么都没有 → 到 [MAX_SHOW_MS] 也必须走，不能永远盖着。
  *
  * 抽成纯函数是为了能用单元测试钉住。这里的边界多等或少等一秒都不会崩，
@@ -67,15 +68,34 @@ object BootGate {
      *
      * 开机那十几秒里 NAS 没连上、列目录超时这类失败**本来就会自动重试**，
      * 以前它们一出现就把开机页顶掉，用户看到的就是「动画闪一下，接着还是旧版那句打不开」。
-     * 现在先在开机页的状态行里把原因写出来；连续 [MAX_TRANSIENT_FAULTS] 次仍不行才让位。
+     * 现在先在开机页的状态行里把原因写出来；累计 [MAX_TRANSIENT_FAULTS] 次仍不行才让位。
+     * 同一批 SMB 失败（列库/列剧/列集同时超时）只算一次，见 [countTransient]。
      */
     const val MAX_TRANSIENT_FAULTS = 2
+
+    /**
+     * 短时间内的多次可重试故障只算一次。
+     *
+     * 开机时 NAS 刚被唤醒，列库 / 列剧 / 列集三个后台任务排在**同一条 SMB 连接**上：
+     * 一次超时会让它们几乎同时失败，同一秒里能收到 3 次失败。按 3 次算，
+     * 开机页刚露脸 17.6 秒就被故障页顶掉，而 1~3 秒后画面其实已经出来了。
+     */
+    const val TRANSIENT_FAULT_DEBOUNCE_MS = 5_000L
+
+    /**
+     * 记一次可重试故障，返回累计次数。
+     *
+     * @param lastAt 上一次计数时刻（0 = 还没记过）
+     * @param count 当前累计次数
+     */
+    fun countTransient(now: Long, lastAt: Long, count: Int): Int =
+        if (lastAt > 0L && now - lastAt < TRANSIENT_FAULT_DEBOUNCE_MS) count else count + 1
 
     /**
      * 故障页要说话时，开机页现在该不该让位。
      *
      * @param retryable 这个故障会不会自动重试（见 MainActivity.showFault 的 retry 参数）
-     * @param transientFaults 开机页显示期间已经挡下的可重试故障次数（含这一次）
+     * @param transientFaults 开机页显示期间已经挡下的可重试故障批次数（含这一批）
      */
     fun yieldsToFault(retryable: Boolean, transientFaults: Int): Boolean =
         !retryable || transientFaults > MAX_TRANSIENT_FAULTS

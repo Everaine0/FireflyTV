@@ -368,7 +368,7 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback, PlaybackEngine
         diagScreen.visibility = View.GONE
         // 层叠顺序（从下到上）：视频 < 配置页 < 切换过渡层 < 天气浮层 < 提示条 < 故障页 < 开机页 < 诊断页。
         // 故障页必须在浮层/提示条之上，否则“连不上 NAS”会被底部文字局部遮住；
-        // 开机页在故障页之上只会短暂挡 350ms（showFault 里 notifyFault 触发淡出），诊断页始终最上。
+        // 开机页在故障页之上，故障页要露出来时开机页会 350ms 淡出（见 bootFaultCommit），诊断页始终最上。
         root.addView(configScreen, matchParent())
         root.addView(switchFlash, matchParent())
         root.addView(overlay, matchParent())
@@ -586,6 +586,8 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback, PlaybackEngine
     private fun playEpisodeNow(path: String, startMs: Long, s: Spot) {
         spot = s
         handedOff = true
+        // 已经开始起播新一集：之前压着的故障先作废，别在画面快出来时闪一页故障
+        cancelBootFault()
         // 开机页/换库过渡页还盖着的话，把状态换成更准确的一句：这时真的在读片源了
         if (bootScreen.isShowing()) bootScreen.setStatus("正在读取片源…")
         if (switchFlash.isLibraryShowing()) switchFlash.setSubtitle("正在加载…")
@@ -1022,6 +1024,7 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback, PlaybackEngine
     private fun openConfigServer() {
         // 配置不完整时是配置页的场：开机页/过渡层必须让开，不能把二维码盖在下面
         if (bootScreen.isShowing()) bootScreen.stop()
+        cancelBootFault()
         switchFlash.stop()
         engine.stop()
         engine.detachSurface()
@@ -1066,6 +1069,8 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback, PlaybackEngine
         if (bootScreen.isShowing()) return
         pausedForBoot = false
         bootTransientFaults = 0
+        lastTransientFaultAt = 0L
+        cancelBootFault()
         trace("enterBoot：显示开机页 fromConfig=$fromConfig")
         bootScreen.show(
             statusText = if (fromConfig) "配置已保存，正在连接 NAS…" else "正在连接 NAS…",
@@ -1084,6 +1089,7 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback, PlaybackEngine
      */
     private fun onBootExit(reason: BootGate.Exit) {
         trace("开机页退场：$reason pausedForBoot=$pausedForBoot visible=${bootScreen.lastVisibleMs()}ms")
+        cancelBootFault()
         bootTransientFaults = 0
         if (reason == BootGate.Exit.TIMEOUT) {
             // 到 90 秒还没有画面：把还在等的原因交给故障页，别留下一片黑。
@@ -1123,6 +1129,42 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback, PlaybackEngine
 
     /** 开机页显示期间替故障页挡下的「会自动重试的失败」次数（见 [BootGate.yieldsToFault]）。 */
     private var bootTransientFaults = 0
+
+    /**
+     * 上一次计「可重试故障」的时刻。
+     *
+     * 长时间休眠的 NAS 刚被唤醒时，列库 / 列剧 / 列集三个后台任务排在同一条 SMB 连接上，
+     * 一次超时会**同时**失败三次；按三次算，开机页会被自己的重试顶掉（实测 17.6 秒）。
+     */
+    private var lastTransientFaultAt = 0L
+
+    /** 开机页本来要让位，但先压着的那条故障（见 [BOOT_FAULT_GRACE_MS]）。 */
+    private var pendingBootFault: String? = null
+    private var pendingBootFaultRetry = false
+    private var pendingBootFaultKeepHud = false
+
+    /**
+     * 压着的故障到点再决定要不要露出来。
+     *
+     * 为什么不在故障一出现就让位：长时间休眠的 NAS 转起来后，故障出现 1~3 秒画面就出来了；
+     * 立刻切故障页会闪一下「打不开」，然后马上又消失 —— 正是用户报的现象。
+     * 先等 [BOOT_FAULT_GRACE_MS]，期间只要首帧到了（[cancelBootFault]）就作废。
+     */
+    private val bootFaultCommit = object : Runnable {
+        override fun run() {
+            val msg = pendingBootFault ?: return
+            val retry = pendingBootFaultRetry
+            val keepHud = pendingBootFaultKeepHud
+            cancelBootFault()
+            if (!bootScreen.isShowing()) return
+            if (gotFirstFrame || engine.isPlaying()) {
+                showFault(null)
+                return
+            }
+            bootScreen.notifyFault()
+            presentFault(msg, retry, keepHud)
+        }
+    }
 
     /** 等网络时的轮询：CONNECTIVITY 广播在个别电视固件上不可靠，直接问状态最稳。 */
     private val networkWaitTick = object : Runnable {
@@ -2112,6 +2154,7 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback, PlaybackEngine
      */
     private fun playChannelNow(name: String, url: String) {
         handedOff = true
+        cancelBootFault()
         if (bootScreen.isShowing()) bootScreen.setStatus("正在连接频道…")
         if (switchFlash.isLibraryShowing()) switchFlash.setSubtitle("正在连接频道…")
         // 直播不记进度（见 PlaybackMode）：把内容身份清掉，定时写盘就不会碰记录
@@ -2333,6 +2376,12 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback, PlaybackEngine
                 "开机页",
                 "${PlaybackVerdict.one(bootScreen.lastVisibleMs() / 1000f)} 秒后$why",
             )
+        }
+
+        // 11) 上次故障原文：有些故障 1~3 秒后画面就出来了，屏幕上闪一下根本来不及看清
+        lastFaultSeen?.let { f ->
+            val age = ((now - lastFaultSeenAt) / 1000).coerceAtLeast(0)
+            lines += DiagScreen.Line("故障", "${age} 秒前 · $f")
         }
 
         return lines
@@ -2565,32 +2614,58 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback, PlaybackEngine
         lastFault = message
         lastFaultAt = System.currentTimeMillis()
         if (message == null) {
+            cancelBootFault()
             faultScreen.visibility = View.GONE
             return
         }
-        // 真有原因要报：浮层和提示条显式收起。
-        // 故障页在 buildViews 里排在 overlay/hudView 之上，层叠上不会再被底部文字遮住，
-        // 这里再显式收一次，避免以后调整层叠顺序时又踩回去。
+        // 诊断页要能复盘「上次到底报了什么」，所以成功清屏时也不清这一份
+        lastFaultSeen = message
+        lastFaultSeenAt = lastFaultAt
         if (bootScreen.isShowing()) {
             // 开机页还盖着：**会自动重试的失败先别顶掉它**。
-            // 开机那十几秒里 NAS 没连上、列目录超时都会自动重试，以前它们一出现就把
-            // 开机页换成故障页 —— 用户看到的正是「动画 2 秒就没了，接着还是旧版那句打不开」。
-            // 现在原因写进开机页的状态行，连续挡 [BootGate.MAX_TRANSIENT_FAULTS] 次仍失败才让位。
-            if (retry) bootTransientFaults++
+            // 同一批 SMB 失败（列库/列剧/列集同时超时）只算一次，不能自己把页面顶掉。
+            if (retry) {
+                bootTransientFaults = BootGate.countTransient(
+                    lastFaultAt, lastTransientFaultAt, bootTransientFaults,
+                )
+                lastTransientFaultAt = lastFaultAt
+            }
             if (!BootGate.yieldsToFault(retry, bootTransientFaults)) {
-                faultScreen.visibility = View.GONE
-                bootScreen.setStatus(message)
-                hideOverlay()
-                if (!keepHud) {
-                    hud.dismiss()
-                    renderHud()
-                }
-                hideDiag()
-                main.postDelayed(retryTick, RETRY_MS)
+                holdFaultOnBootPage(message, retry, keepHud)
                 return
             }
-            bootScreen.notifyFault()
+            // 该让位了，但先压 [BOOT_FAULT_GRACE_MS]：长时间休眠的 NAS 刚转起来时，
+            // 故障出现后 1~3 秒画面就出来了，立刻切故障页只会闪一下「打不开」。
+            val first = pendingBootFault == null
+            pendingBootFault = message
+            pendingBootFaultRetry = retry
+            pendingBootFaultKeepHud = keepHud
+            holdFaultOnBootPage(message, retry, keepHud)
+            if (first) main.postDelayed(bootFaultCommit, BOOT_FAULT_GRACE_MS)
+            return
         }
+        presentFault(message, retry, keepHud)
+    }
+
+    /** 故障页先别出来：留在开机页上把原因写进状态行，并保持自动重试。 */
+    private fun holdFaultOnBootPage(message: String, retry: Boolean, keepHud: Boolean) {
+        faultScreen.visibility = View.GONE
+        bootScreen.setStatus(message)
+        hideOverlay()
+        if (!keepHud) {
+            hud.dismiss()
+            renderHud()
+        }
+        hideDiag()
+        if (retry) {
+            main.removeCallbacks(retryTick)
+            main.postDelayed(retryTick, RETRY_MS)
+        }
+    }
+
+    /** 真正把故障页摆到屏幕上（开机页退场、或压够 [BOOT_FAULT_GRACE_MS] 之后）。 */
+    private fun presentFault(message: String, retry: Boolean, keepHud: Boolean) {
+        main.removeCallbacks(retryTick)
         hideOverlay()
         switchFlash.notifyFault()
         if (!keepHud) {
@@ -2607,6 +2682,12 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback, PlaybackEngine
         }
     }
 
+    /** 画面已经出来/换了内容：压着的故障作废，别再闪出来。 */
+    private fun cancelBootFault() {
+        pendingBootFault = null
+        main.removeCallbacks(bootFaultCommit)
+    }
+
     /**
      * 上一次报给用户的故障原因（null = 最近一次是成功的），以及它是什么时候报的。
      *
@@ -2616,6 +2697,10 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback, PlaybackEngine
      */
     private var lastFault: String? = null
     private var lastFaultAt = 0L
+
+    /** 最近一次真正报过的故障（成功后也不清），诊断页复盘「刚才那句是什么」用。 */
+    private var lastFaultSeen: String? = null
+    private var lastFaultSeenAt = 0L
 
     // ---- PlaybackEngine.Listener ----
 
@@ -2910,6 +2995,14 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback, PlaybackEngine
 
         /** 等网络时的问询间隔：开机时 Wi-Fi 通常几秒就好，500ms 内接上就能立刻起播。 */
         private const val NETWORK_POLL_MS = 500L
+
+        /**
+         * 该让位给故障页时，先压多久。
+         *
+         * 长时间休眠的 NAS 刚被唤醒时，故障出现后 1~3 秒画面就出来了；立刻切故障页
+         * 只会闪一下「打不开」。5 秒内首帧一到就作废，真的没画面才把原因摆出来。
+         */
+        private const val BOOT_FAULT_GRACE_MS = 5_000L
 
         /** 诊断页刷新间隔（1 Hz）：再快没意义，还费 CPU。 */
         private const val DIAG_INTERVAL_MS = 1_000L

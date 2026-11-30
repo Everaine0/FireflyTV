@@ -96,7 +96,33 @@ class BootGateTest {
 
     @Test
     fun `不会重试的故障立刻让位`() {
-        // 片源损坏这类失败重试也没用，原因必须马上可见
+        // 片源损坏这类失败重试也没用，走让位路径（真正露故障页前还会压 5 秒，见 BOOT_FAULT_GRACE_MS）
         assertEquals(true, BootGate.yieldsToFault(retryable = false, transientFaults = 1))
+    }
+
+    @Test
+    fun `第一次可重试故障算一次`() {
+        assertEquals(1, BootGate.countTransient(t0, lastAt = 0L, count = 0))
+    }
+
+    @Test
+    fun `同一批失败在防抖窗口内只算一次`() {
+        // 列库 / 列剧 / 列集排在同一条 SMB 连接上，一次超时会同时失败
+        val first = BootGate.countTransient(t0, lastAt = 0L, count = 0)
+        assertEquals(1, first)
+        assertEquals(1, BootGate.countTransient(t0 + 100L, lastAt = t0, count = first))
+        assertEquals(1, BootGate.countTransient(t0 + 4_999L, lastAt = t0, count = first))
+    }
+
+    @Test
+    fun `隔开窗口的失败重新计数`() {
+        assertEquals(
+            2,
+            BootGate.countTransient(
+                t0 + BootGate.TRANSIENT_FAULT_DEBOUNCE_MS,
+                lastAt = t0,
+                count = 1,
+            ),
+        )
     }
 }
