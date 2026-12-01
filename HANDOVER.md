@@ -6,14 +6,15 @@
 
 - Gitea：`http://8.146.238.150:10200/everaine/firefly-tv`，分支 `main`。
 - GitHub 镜像：`https://github.com/Everaine0/FireflyTV`（公开）；`main` 与 tags 同步，
-  Release `v1.1.4` 同样提供 `app-release.apk` 与 `firefly-tv-1.1.3.apk`：
+  Release `v1.1.4` 提供 `FireflyTV-v1.1.4.apk`：
   `https://github.com/Everaine0/FireflyTV/releases/tag/v1.1.4`。
   推送用 Windows Git Credential Manager 的 Everaine0 账号（token 不进仓库）。
-- Release：`v1.1.4`，资产 `app-release.apk`（24,758,423 B，
+- Release：`v1.1.4`，资产 `FireflyTV-v1.1.4.apk`（24,758,423 B，
   SHA-256 `cd86e43efc79800b990982175f64f6819539f344253cc36d1af1106b0aa6c7e0`）；
   本地留档 `firefly-apk/firefly-tv-1.1.4.apk`（`firefly-apk/` 不入库）。
-- 回滚资产：`firefly-tv-1.1.3.apk`（24,758,131 B，
-  SHA-256 `81217249916e92f335072cc039eb17d29d70aa4972d11a1a6a81453402c54668`）。
+- 回滚：到 `v1.1.3` 的 Release 下载 `FireflyTV-v1.1.3.apk`（24,758,131 B，
+  SHA-256 `81217249916e92f335072cc039eb17d29d70aa4972d11a1a6a81453402c54668`）；
+  本版 Release 不再重复上传上一版 APK。
 - 包名 `com.firefly.tv`；签名复用 Windows debug keystore
   （证书 SHA-256 `da14fe1d035dff9284bbbbbd91715d98c88aa10064b63fa36245bf67b4186272`）。
   同签名覆盖安装保留配置和观看记录。
@@ -100,6 +101,9 @@ GitHub 全量 clone `Bilibili/FFmpeg` 太慢（十几分钟还没完），改用
   - 断网（`ifconfig eth0 down`，等 ConnectivityService 掉网）后重启：开机页显示
     「正在等待网络连接…」，不产生「连接超时」假故障；`ifconfig eth0 up` 后约 2 秒
     自动变成「网络已连接，正在打开 NAS…」并继续起播。
+- 发布资产核对（2026-12-01）：Gitea/GitHub 的 `v1.0.2`–`v1.1.4` 每个 Release
+  只剩一个 `FireflyTV-v<版本>.apk`；上一版回滚包已删，回滚链接指向对应历史 Release
+  （全部 HTTP 200）；新补的 GitHub 资产 SHA-256 与本地一致。
 - 截图：`docs/images/boot.png`（1.1.2 版式，1.1.3 视觉未变）、`docs/images/switch.png`（换库过渡页）。
   AVD 1920×1080/density 320；配置用 `scripts/push-prefs.sh` + `build/tmp/fake-prefs.xml`
   （gitignored）。过渡页截图是在 debug 预览里隐藏 SurfaceView 后拍的：模拟器软件渲染下
@@ -124,12 +128,15 @@ AVD：`firefly_tv`（API 22 / x86 / 1920×1080 / density 320）。安装：
 1. `git push origin main`；`git tag -a v1.1.4 -m ... && git push origin v1.1.4`。
 2. Gitea API：`POST /api/v1/repos/everaine/firefly-tv/releases`（token 只从
    `~/.git-credentials` 读，不写进仓库/不打印），body 含安装、覆盖、回滚、未验证项。
-3. 上传资产 `app-release.apk`，记录 SHA-256。
+3. 上传资产：文件名固定为 `FireflyTV-v<版本>.apk`；每个 Release **只放本版本 APK**，
+   不再上传上一版回滚包。回滚说明链接到上一版 Release（历史版本各自独立发布）。
+   记录 SHA-256。
 4. Release 页面：`http://8.146.238.150:10200/everaine/firefly-tv/releases/tag/v1.1.4`。
+   GitHub 同步建同一个 tag 的 Release，资产命名与 Gitea 一致。
 
 ## 回滚
 
-- 回滚资产：`firefly-apk/firefly-tv-1.1.3.apk`（1.1.3 / versionCode 7，SHA-256 `81217249916e92f335072cc039eb17d29d70aa4972d11a1a6a81453402c54668`）；Release 侧同版本资产可从 `v1.1.3` 标签重新取。
+- 回滚资产：`firefly-apk/firefly-tv-1.1.3.apk`（1.1.3 / versionCode 7，SHA-256 `81217249916e92f335072cc039eb17d29d70aa4972d11a1a6a81453402c54668`）；Gitea/GitHub 的 `v1.1.3` Release 提供同名版本化资产 `FireflyTV-v1.1.3.apk`。
 - 从 tag `v1.1.3` 重建：同一份 AAR、同一把 debug keystore，`versionCode 7`。
 - 1.1.4 覆盖 1.1.3 是升级；回滚到 1.1.3 是降级，电视 U 盘安装需要先卸载
   （会清配置和观看记录），或用 adb `install -d`。所以回滚前先保留 1.1.3 的 APK，再决定。

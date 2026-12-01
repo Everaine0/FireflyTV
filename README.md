@@ -120,9 +120,9 @@ TextureView，4K 解码和送显风险很大。过渡页只动普通 View，不�
 
 ## 安装（预构建包）
 
-每个版本的 Release 都提供 app-release.apk（当前 1.1.4 / versionCode 8）：
+每个版本的 Release **只放本版本**的 APK，文件名带版本号（当前 `FireflyTV-v1.1.4.apk` / versionCode 8）：
 
-1. 从本仓库的 Release 页面下载 app-release.apk。
+1. 从本仓库的 Release 页面下载对应版本的 `FireflyTV-v<版本>.apk`。
 2. U 盘拷到电视 → 电视文件管理里安装；或手机电视助手局域网推送。
 3. 覆盖安装不需要卸载：正式包与现有电视包复用同一把 debug 签名，配置和观看记录都保留。
 
@@ -130,7 +130,7 @@ TextureView，4K 解码和送显风险很大。过渡页只动普通 View，不�
 同一把签名。不要卸载 —— 卸载会清掉配置和观看记录；先确认构建用的是电视上那把
 debug keystore，再重新出包。
 
-回滚：保留上一版 APK（`firefly-apk/firefly-tv-1.1.3.apk`），或从 tag `v1.1.3` 重新构建，用同样的覆盖安装方式装回。
+回滚：到上一版 `v1.1.3` 的 Release 下载 `FireflyTV-v1.1.3.apk`（本地留档 `firefly-apk/firefly-tv-1.1.3.apk`），或从 tag `v1.1.3` 重新构建，用同样的覆盖安装方式装回。**本版 Release 里不会重复放上一版 APK。**
 
 ## 首次配置
 
