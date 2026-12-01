@@ -5,6 +5,10 @@
 ## 仓库与发布
 
 - Gitea：`http://8.146.238.150:10200/everaine/firefly-tv`，分支 `main`。
+- GitHub 镜像：`https://github.com/Everaine0/FireflyTV`（公开）；`main` 与 tags 同步，
+  Release `v1.1.4` 同样提供 `app-release.apk` 与 `firefly-tv-1.1.3.apk`：
+  `https://github.com/Everaine0/FireflyTV/releases/tag/v1.1.4`。
+  推送用 Windows Git Credential Manager 的 Everaine0 账号（token 不进仓库）。
 - Release：`v1.1.4`，资产 `app-release.apk`（24,758,423 B，
   SHA-256 `cd86e43efc79800b990982175f64f6819539f344253cc36d1af1106b0aa6c7e0`）；
   本地留档 `firefly-apk/firefly-tv-1.1.4.apk`（`firefly-apk/` 不入库）。
