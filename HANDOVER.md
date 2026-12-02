@@ -175,6 +175,11 @@ AVD：`firefly_tv`（API 22 / x86 / 1920×1080 / density 320）。安装：
   `build/ijkbuild/.../extra` 内核源码、AVD 用户数据。
 - 共释放约 10 GB：WSL 3.9 GB、Windows 构建树 0.3 GB、Gradle 缓存 0.8 GB、
   Windows 临时目录 3.0 GB、AVD 快照 2.1 GB。
+- 2026-12-02 再次清理：同样删除 WSL `build/apk`、`build/tmp`、Windows 项目
+  `app/build`/`.gradle`、Gradle `8.11.1`/`build-cache-1`/`daemon`、AVD 快照、
+  Windows `%TEMP%` 中 3 天前的文件。共释放约 **35.7 GB**：Windows Temp 32.9 GB
+  （大量 11 月下旬的 `sysseed-edge-*` 测试目录）、AVD 快照 2.0 GB、Gradle 0.7 GB、
+  Windows 项目 0.17 GB、WSL 0.02 GB。NDK、内核源码、AAR、`build-out`、`firefly-apk` 均未动。
 - 下次重编内核：`bash scripts/build-ijkplayer.sh` 会从 `extra/` 重铺源码并重编；
   AAR 仍在，普通 `win-build.sh` 不受影响，只是第一次构建要重新生成 Gradle 缓存，会慢一些。
 - 仍占空间、但**不是缓存**（删前要确认）：`build/ijkbuild/android-ndk-r10e` 3.4 GB、
