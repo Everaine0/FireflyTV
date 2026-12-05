@@ -105,9 +105,10 @@ GitHub 全量 clone `Bilibili/FFmpeg` 太慢（十几分钟还没完），改用
     《娘道》/「本剧已经播完」/「将在 10 秒后重头播放」/倒计时进度条/「按 OK 键立即重播」/「共 76 集」；
     倒计时每秒刷新（10→9…）。**触发链路（最后一集 onCompletion → 剧终页 → 10 秒后第 1 集）
     模拟器没有 NAS 片源，未实测**；release 包安装启动正常（开机页版本 1.2.0）。
-- 发布资产核对（2026-12-01）：Gitea/GitHub 的 `v1.0.2`–`v1.1.4` 每个 Release
-  只剩一个 `FireflyTV-v<版本>.apk`；上一版回滚包已删，回滚链接指向对应历史 Release
-  （全部 HTTP 200）；新补的 GitHub 资产 SHA-256 与本地一致。
+- 发布资产核对（2026-12-05）：GitHub `v1.2.0` 的 `FireflyTV-v1.2.0.apk` 匿名下载
+  SHA-256 与本地一致（`6d69300a…`），Release 只有这一个资产；Gitea `v1.2.0` 的资产 API
+  返回 name/size 一致（`24,760,911 B`）。该 Gitea 实例的网页与 `/attachments/` 匿名访问返回
+  401（需要登录），API 用 `~/.git-credentials` 的 Basic Auth 可验证；安装包以 GitHub Release 为准。
 - 截图：`docs/images/boot.png`（1.1.2 版式，1.1.3 视觉未变）、`docs/images/switch.png`（换库过渡页）、
   `docs/images/end.png`（1.2.0 剧终页）。AVD 1920×1080/density 320；配置用 `scripts/push-prefs.sh` +
   `build/tmp/fake-prefs.xml`（gitignored）。过渡页/剧终页截图都是在 debug 预览里隐藏 SurfaceView 后拍的：
@@ -130,8 +131,11 @@ AVD：`firefly_tv`（API 22 / x86 / 1920×1080 / density 320）。安装：
 ## 发布流程
 
 1. `git push origin main`；`git tag -a v1.2.0 -m ... && git push origin v1.2.0`。
-2. Gitea API：`POST /api/v1/repos/everaine/firefly-tv/releases`（token 只从
-   `~/.git-credentials` 读，不写进仓库/不打印），body 含安装、覆盖、回滚、未验证项。
+2. Gitea API：`POST /api/v1/repos/everaine/firefly-tv/releases`（账号从
+   `~/.git-credentials` 读，Basic Auth；不写进仓库/不打印），body 含安装、覆盖、回滚、未验证项。
+   GitHub API：`Authorization: Bearer <token>`，token 用
+   `printf 'protocol=https\nhost=github.com\n\n' | /mnt/d/Git/mingw64/bin/git-credential-manager.exe get`
+   取（不落盘/不打印）；资产走 `POST /repos/Everaine0/FireflyTV/releases/{id}/assets?name=...`。
 3. 上传资产：文件名固定为 `FireflyTV-v<版本>.apk`；每个 Release **只放本版本 APK**，
    不再上传上一版回滚包。回滚说明链接到上一版 Release（历史版本各自独立发布）。
    记录 SHA-256。
