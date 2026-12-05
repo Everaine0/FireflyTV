@@ -1,19 +1,19 @@
 # HANDOVER：构建、发布与维护记录
 
-最后更新：2026-12-05 ｜ 当前版本 1.2.0（versionCode 9）｜ code commit `3289760` ｜ tag `v1.2.0`
+最后更新：2026-12-05 ｜ 当前版本 1.2.1（versionCode 10）｜ code commit `6467412` ｜ tag `v1.2.1`
 
 ## 仓库与发布
 
 - Gitea：`http://8.146.238.150:10200/everaine/firefly-tv`，分支 `main`。
 - GitHub 镜像：`https://github.com/Everaine0/FireflyTV`（公开）；`main` 与 tags 同步，
-  Release `v1.2.0` 提供 `FireflyTV-v1.2.0.apk`：
-  `https://github.com/Everaine0/FireflyTV/releases/tag/v1.2.0`。
+  Release `v1.2.1` 提供 `FireflyTV-v1.2.1.apk`：
+  `https://github.com/Everaine0/FireflyTV/releases/tag/v1.2.1`。
   推送用 Windows Git Credential Manager 的 Everaine0 账号（token 不进仓库）。
-- Release：`v1.2.0`，资产 `FireflyTV-v1.2.0.apk`（24,760,911 B，
+- Release：`v1.2.1`，资产 `FireflyTV-v1.2.1.apk`（24,760,910 B，
+  SHA-256 `e8177d7ac5dc029d114d0184b3ee8986b53a41e99ea354b9390bf40a9477f223`）；
+  本地留档 `firefly-apk/firefly-tv-1.2.1.apk`（`firefly-apk/` 不入库）。
+- 回滚：到 `v1.2.0` 的 Release 下载 `FireflyTV-v1.2.0.apk`（24,760,911 B，
   SHA-256 `6d69300abcac34f9e30cff1bac580a471c597b1f3cfab06fac1e47240d6ee245`）；
-  本地留档 `firefly-apk/firefly-tv-1.2.0.apk`（`firefly-apk/` 不入库）。
-- 回滚：到 `v1.1.4` 的 Release 下载 `FireflyTV-v1.1.4.apk`（24,758,423 B，
-  SHA-256 `cd86e43efc79800b990982175f64f6819539f344253cc36d1af1106b0aa6c7e0`）；
   本版 Release 不再重复上传上一版 APK。
 - 包名 `com.firefly.tv`；签名复用 Windows debug keystore
   （证书 SHA-256 `da14fe1d035dff9284bbbbbd91715d98c88aa10064b63fa36245bf67b4186272`）。
@@ -38,7 +38,7 @@ ANDROID_HOME='D:\AndroidSDK' WIN_ROOT='E:\firefly-build' \
 - JDK：`C:\Program Files\Microsoft\jdk-17.0.18.8-hotspot`
 - SDK：`D:\AndroidSDK`（build-tools 36.1.0 / platforms 34）
 - Gradle：`%USERPROFILE%\.gradle\wrapper\dists\gradle-8.11.1-bin\...`
-- 验证结果：302 项单测 0 失败；release 构建正常（缓存热、R8 正常）。
+- 验证结果：304 项单测 0 失败；release 构建正常（缓存热、R8 正常）。
 - `scripts/win-build.sh` 在 WSL 侧先建 `build/apk`，否则 `.bat` 的产物回拷会静默失败；
   该脚本有可执行位（755），其余脚本按 README 用 `bash scripts/xxx.sh` 调用。
 
@@ -88,9 +88,10 @@ GitHub 全量 clone `Bilibili/FFmpeg` 太慢（十几分钟还没完），改用
 
 ## 测试与验证
 
-- 单测：`testDebugUnitTest` 302 项，0 失败（2026-12-05；新增 `ShowEndGateTest` 9 项）。
-- Release APK：`versionCode 9 / versionName 1.2.0`，minSdk 21 / targetSdk 34，
-  native-code 三个 ABI，debug 签名；AVD API 22/x86 安装启动正常（开机页版本号已是 1.2.0）。
+- 单测：`testDebugUnitTest` 304 项，0 失败（2026-12-05；`ShowEndGateTest` 9 项，
+  1.2.1 的 `KeyGuardTest` 新增「慢一拍的第二次按键」与「窗口钉在 800ms」2 项，共 7 项）。
+- Release APK：`versionCode 10 / versionName 1.2.1`，minSdk 21 / targetSdk 34，
+  native-code 三个 ABI，debug 签名；AVD API 22/x86 安装启动正常（开机页版本号已是 1.2.1）。
 - 模拟器实测（AVD，NAS 指向不可达地址）：
   - 1.1.2（基线）：开机页约 8 秒后被故障页顶掉，随后「故障页 → 纯黑 10 秒 → 故障页」循环；
   - 1.1.3：开机页一直留着，状态行写「连接超时，检查地址和网络」，连续 3 次重试失败
@@ -105,6 +106,9 @@ GitHub 全量 clone `Bilibili/FFmpeg` 太慢（十几分钟还没完），改用
     《娘道》/「本剧已经播完」/「将在 10 秒后重头播放」/倒计时进度条/「按 OK 键立即重播」/「共 76 集」；
     倒计时每秒刷新（10→9…）。**触发链路（最后一集 onCompletion → 剧终页 → 10 秒后第 1 集）
     模拟器没有 NAS 片源，未实测**；release 包安装启动正常（开机页版本 1.2.0）。
+  - 1.2.1：release 包（versionCode 10 / 1.2.1）安装启动正常；方向键防抖 800ms 由
+    `KeyGuardTest` 7 项覆盖（含 0.5s/0.7s 的第二次按键）。模拟器开机页阶段方向键被吞掉，
+    **没有在真机上量过老人遥控器的第二次按键间隔**，0.8 秒是否最优待观察。
 - 发布资产核对（2026-12-05）：GitHub `v1.2.0` 的 `FireflyTV-v1.2.0.apk` 匿名下载
   SHA-256 与本地一致（`6d69300a…`），Release 只有这一个资产；Gitea `v1.2.0` 的资产 API
   返回 name/size 一致（`24,760,911 B`）。该 Gitea 实例的网页与 `/attachments/` 匿名访问返回
@@ -130,7 +134,7 @@ AVD：`firefly_tv`（API 22 / x86 / 1920×1080 / density 320）。安装：
 
 ## 发布流程
 
-1. `git push origin main`；`git tag -a v1.2.0 -m ... && git push origin v1.2.0`。
+1. `git push origin main`；`git tag -a v1.2.1 -m ... && git push origin v1.2.1`。
 2. Gitea API：`POST /api/v1/repos/everaine/firefly-tv/releases`（账号从
    `~/.git-credentials` 读，Basic Auth；不写进仓库/不打印），body 含安装、覆盖、回滚、未验证项。
    GitHub API：`Authorization: Bearer <token>`，token 用
@@ -139,15 +143,15 @@ AVD：`firefly_tv`（API 22 / x86 / 1920×1080 / density 320）。安装：
 3. 上传资产：文件名固定为 `FireflyTV-v<版本>.apk`；每个 Release **只放本版本 APK**，
    不再上传上一版回滚包。回滚说明链接到上一版 Release（历史版本各自独立发布）。
    记录 SHA-256。
-4. Release 页面：`https://gitea.local.zleap.fyi/everaine/firefly-tv/releases/tag/v1.2.0`。
+4. Release 页面：`https://gitea.local.zleap.fyi/everaine/firefly-tv/releases/tag/v1.2.1`。
    GitHub 同步建同一个 tag 的 Release，资产命名与 Gitea 一致。
 
 ## 回滚
 
-- 回滚资产：`firefly-apk/firefly-tv-1.1.4.apk`（1.1.4 / versionCode 8，SHA-256 `cd86e43efc79800b990982175f64f6819539f344253cc36d1af1106b0aa6c7e0`）；Gitea/GitHub 的 `v1.1.4` Release 提供同名版本化资产 `FireflyTV-v1.1.4.apk`。
-- 从 tag `v1.1.4` 重建：同一份 AAR、同一把 debug keystore，`versionCode 8`。
-- 1.2.0 覆盖 1.1.4 是升级；回滚到 1.1.4 是降级，电视 U 盘安装需要先卸载
-  （会清配置和观看记录），或用 adb `install -d`。所以回滚前先保留 1.1.4 的 APK，再决定。
+- 回滚资产：`firefly-apk/firefly-tv-1.2.0.apk`（1.2.0 / versionCode 9，SHA-256 `6d69300abcac34f9e30cff1bac580a471c597b1f3cfab06fac1e47240d6ee245`）；Gitea/GitHub 的 `v1.2.0` Release 提供同名版本化资产 `FireflyTV-v1.2.0.apk`。
+- 从 tag `v1.2.0` 重建：同一份 AAR、同一把 debug keystore，`versionCode 9`。
+- 1.2.1 覆盖 1.2.0 是升级；回滚到 1.2.0 是降级，电视 U 盘安装需要先卸载
+  （会清配置和观看记录），或用 adb `install -d`。所以回滚前先保留 1.2.0 的 APK，再决定。
 - 不要换签名：换签名会 `INSTALL_FAILED_UPDATE_INCOMPATIBLE`，卸载会丢配置和记录。
 
 ## 已知坑（按重要性）
@@ -159,6 +163,8 @@ AVD：`firefly_tv`（API 22 / x86 / 1920×1080 / density 320）。安装：
 - `pack-ijkplayer-aar.sh` 固定从 `app/libs/` 根找官方 AAR；打完后移回 `stock-aar/`。
 - R8 会报 `MediaCodecChoice.kt` 的 unused param warning，无影响。
 - 过渡页/剧终页在模拟器截图时会被 SurfaceView 盖住；只是预览环境问题，真实电视上视频层与过渡层正常叠加。
+- **方向键防抖 800ms 是给老人调大的**（1.2.1）：第二次按键常落在 0.5~0.7 秒。要再调只改
+  `KeyGuard.WINDOW_MS`；别顺手把上下翻页的 0.4 秒动画也改掉，两者现在不是同一个数。
 - **剧终页只在整部剧的最后一集正常播完时出现**（`ShowEndGate.isLastEpisode`）；最后一集文件损坏
   走 `skipBrokenEpisode`，仍按 §8 换下一部剧 —— 别把「打不开」改成「本剧播完」，否则会从头再撞坏文件。
 - 剧终页的倒计时回调归 `MainActivity.endTick` 管：任何导航/故障/配置页/重新起播都必须先
@@ -201,7 +207,8 @@ AVD：`firefly_tv`（API 22 / x86 / 1920×1080 / density 320）。安装：
 
 - 真机 4K 帧率、中文 TTS、设置键 keyCode、长虹主屏抢占。
 - https 直播源在真实网络下的起播。
-- 老人实际观感：开机页 1.1.2 左侧遥控器 + 右侧三行提示、开机页 5 秒、过渡页 0.4 秒、400ms 防抖是否需要调参。
+- 老人实际观感：开机页 1.1.2 左侧遥控器 + 右侧三行提示、开机页 5 秒、过渡页 0.4 秒；
+  1.2.1 的方向键防抖 800ms 是否够用、会不会让故意连按换剧觉得慢，还需要真机观察。
 - 真机开机自启时网络就绪要多久、开机页实际露脸时长（诊断页有「开机页」和「故障」两行，
   用户复现时直接读这两行）。
 - 长时间休眠 NAS 首次打开的真实时序：1.1.4 只在模拟器验证了「3 批失败 + 5 秒缓冲」，
