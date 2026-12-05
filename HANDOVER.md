@@ -109,7 +109,10 @@ GitHub 全量 clone `Bilibili/FFmpeg` 太慢（十几分钟还没完），改用
   - 1.2.1：release 包（versionCode 10 / 1.2.1）安装启动正常；方向键防抖 800ms 由
     `KeyGuardTest` 7 项覆盖（含 0.5s/0.7s 的第二次按键）。模拟器开机页阶段方向键被吞掉，
     **没有在真机上量过老人遥控器的第二次按键间隔**，0.8 秒是否最优待观察。
-- 发布资产核对（2026-12-05）：GitHub `v1.2.0` 的 `FireflyTV-v1.2.0.apk` 匿名下载
+- 发布资产核对（2026-12-05，v1.2.1）：GitHub `v1.2.1` 的 `FireflyTV-v1.2.1.apk` 匿名下载
+  SHA-256 与本地一致（`e8177d7a…`），Release 只有这一个资产；Gitea `v1.2.1` 的资产 API
+  name/size 一致（`24,760,910 B`）；Release 页面 HTTP 200。
+- 发布资产核对（2026-12-05，v1.2.0）：GitHub `v1.2.0` 的 `FireflyTV-v1.2.0.apk` 匿名下载
   SHA-256 与本地一致（`6d69300a…`），Release 只有这一个资产；Gitea `v1.2.0` 的资产 API
   返回 name/size 一致（`24,760,911 B`）。该 Gitea 实例的网页与 `/attachments/` 匿名访问返回
   401（需要登录），API 用 `~/.git-credentials` 的 Basic Auth 可验证；安装包以 GitHub Release 为准。
