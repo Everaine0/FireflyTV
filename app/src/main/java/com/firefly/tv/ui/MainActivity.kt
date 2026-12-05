@@ -57,6 +57,7 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback, PlaybackEngine
     private lateinit var hudView: HudView
     private lateinit var switchFlash: SwitchFlash
     private lateinit var bootScreen: BootScreen
+    private lateinit var showEndScreen: ShowEndScreen
     private lateinit var diagScreen: DiagScreen
 
     private lateinit var engine: PlaybackEngine
@@ -223,6 +224,9 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback, PlaybackEngine
     /** 按键反馈条。没有它，切库那几秒屏幕上什么都没有，看起来就是卡死。 */
     private val hud = SwitchHud()
 
+    /** 整部剧播完后的剧终页倒计时（纯逻辑，见 [ShowEndGate]）。 */
+    private val showEndGate = ShowEndGate()
+
     /** 方向键 400ms 防抖：老人容易连按，而每次换库都可能是一轮 SMB 列目录。 */
     private val navGuard = KeyGuard()
 
@@ -237,6 +241,27 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback, PlaybackEngine
     private val hudTick = object : Runnable {
         override fun run() {
             if (renderHud()) main.postDelayed(this, HUD_TICK_MS)
+        }
+    }
+
+    /**
+     * 剧终页的倒计时。
+     *
+     * 10Hz 只为让底部进度条走得平滑；秒数只在整秒跳变时重排。到点就从第 1 集重播，
+     * 不需要用户按键。任何导航、故障、配置页都会先 [stopShowEnd] 撤掉它 ——
+     * 否则倒计时会在别的页面背后把这部老剧重新开起来。
+     */
+    private val endTick = object : Runnable {
+        override fun run() {
+            if (!showEndScreen.isShowing()) return
+            val now = System.currentTimeMillis()
+            if (showEndGate.isDone(now)) {
+                trace("剧终页倒计时结束：《$showName》从第 1 集重播")
+                replayShowFromStart()
+                return
+            }
+            showEndScreen.render(showEndGate.secondsLeft(now), showEndGate.remainingFraction(now))
+            main.postDelayed(this, END_TICK_MS)
         }
     }
 
@@ -357,6 +382,7 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback, PlaybackEngine
         faultScreen = FaultScreen(this)
         switchFlash = SwitchFlash(this)
         bootScreen = BootScreen(this)
+        showEndScreen = ShowEndScreen(this)
         diagScreen = DiagScreen(this)
 
         configScreen.visibility = View.GONE
@@ -365,14 +391,17 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback, PlaybackEngine
         faultScreen.visibility = View.GONE
         switchFlash.visibility = View.GONE
         bootScreen.visibility = View.GONE
+        showEndScreen.visibility = View.GONE
         diagScreen.visibility = View.GONE
-        // 层叠顺序（从下到上）：视频 < 配置页 < 切换过渡层 < 天气浮层 < 提示条 < 故障页 < 开机页 < 诊断页。
+        // 层叠顺序（从下到上）：视频 < 配置页 < 切换过渡层 < 天气浮层 < 提示条 < 剧终页 < 故障页 < 开机页 < 诊断页。
         // 故障页必须在浮层/提示条之上，否则“连不上 NAS”会被底部文字局部遮住；
+        // 剧终页在提示条之上（它要独占屏幕），但故障页要能盖住它；
         // 开机页在故障页之上，故障页要露出来时开机页会 350ms 淡出（见 bootFaultCommit），诊断页始终最上。
         root.addView(configScreen, matchParent())
         root.addView(switchFlash, matchParent())
         root.addView(overlay, matchParent())
         root.addView(hudView, matchParent())
+        root.addView(showEndScreen, matchParent())
         root.addView(faultScreen, matchParent())
         root.addView(bootScreen, matchParent())
         root.addView(diagScreen, matchParent())
@@ -997,13 +1026,18 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback, PlaybackEngine
         }
     }
 
-    /** OK：诊断页开着就关掉；开机页期间吞掉；否则看天气。 */
+    /** OK：诊断页开着就关掉；开机页期间吞掉；剧终页上立刻重播；否则看天气。 */
     private fun onOkPressed() {
         if (diagScreen.visibility == View.VISIBLE) {
             hideDiag()
             return
         }
         if (bootScreen.isShowing()) return
+        // 剧终页：老人想马上看就按 OK，不必等完 10 秒
+        if (showEndScreen.isShowing()) {
+            replayShowFromStart()
+            return
+        }
         toggleOverlay()
     }
 
@@ -1023,6 +1057,7 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback, PlaybackEngine
 
     private fun openConfigServer() {
         // 配置不完整时是配置页的场：开机页/过渡层必须让开，不能把二维码盖在下面
+        stopShowEnd("进入配置页")
         if (bootScreen.isShowing()) bootScreen.stop()
         cancelBootFault()
         switchFlash.stop()
@@ -1067,6 +1102,7 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback, PlaybackEngine
      */
     private fun enterBoot(fromConfig: Boolean = false) {
         if (bootScreen.isShowing()) return
+        stopShowEnd("显示开机页")
         pausedForBoot = false
         bootTransientFaults = 0
         lastTransientFaultAt = 0L
@@ -1207,6 +1243,8 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback, PlaybackEngine
 
     private fun startPlayback() {
         main.removeCallbacks(retryTick)
+        // 从这里重新起播就不该再有剧终页在倒计时（否则两拨播放会互相覆盖）
+        stopShowEnd("重新起播")
         // 新的一轮启动：还没把任何内容交给播放器
         handedOff = false
         val cfg = Config.smb(this)
@@ -1601,6 +1639,7 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback, PlaybackEngine
         userInitiated: Boolean = false,
     ) {
         if (libraries.isEmpty()) return
+        stopShowEnd("换库")
         if (Navigator.skipExhausted(skipDepth, libraries.size)) {
             // 转了一整圈，一个能播的都没找到。老版本这里会**无限跳**：每跳一次一轮 SMB
             // 列目录，屏幕上就是唰唰唰跳个不停、永远不停下来，也不说为什么（实机反馈）。
@@ -1746,6 +1785,8 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback, PlaybackEngine
      */
     private fun switchShowOrChannel(delta: Int, userInitiated: Boolean = true) {
         if (libraries.isEmpty()) return
+        // 用户要换剧/换台：立刻撤掉剧终页，别让它的倒计时在背后把老剧重新开起来
+        stopShowEnd("换剧/换台")
         trace("switchShowOrChannel delta=$delta lib=${libraries.getOrNull(libIndex)?.name} shows=${shows.size} chans=${channels.size}")
         // 先把这个库当前看到哪儿了写下来，再换 —— 否则刚看的这几秒会丢
         saveRecord(force = true)
@@ -1906,6 +1947,7 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback, PlaybackEngine
     }
 
     private fun playEpisode(startMs: Long) {
+        stopShowEnd("开始播放另一集")
         val lib = libraries.getOrNull(libIndex) as? Library.Video ?: return
         val ep = episodes.getOrNull(episodeIndex) ?: return
         // 真有东西要播了：把「连续空剧」的计数清掉（它只用来给自动换剧封顶）
@@ -2008,23 +2050,91 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback, PlaybackEngine
      */
     private var pendingAudioCheck: String? = null
 
-    /** 一集播完自动下一集 → 全剧播完下一部剧 → 最后一部回到该库第一部（DESIGN §5）。 */
+    /** 一集播完：还有下一集就自动连播；最后一集播完交给剧终页（[showShowFinished]）。 */
     private fun onEpisodeFinished() {
-        val libNow = libraries.getOrNull(libIndex)
-        trace("onEpisodeFinished lib=${libNow?.name} show=[$showName] ep=$episodeIndex/${episodes.size}")
-        if (episodeIndex + 1 < episodes.size) {
-            episodeIndex++
-            // 下一集自己的续播点，别用 0 把它抹掉（见 [autoAdvanceStartMs]）。
-            // `libNow` 为空（库还没就绪）时按 0 处理：宁可从头，也不要拿错库的记录去 seek。
-            playEpisode(autoAdvanceStartMs(libNow?.name.orEmpty(), showName, episodeIndex))
+        trace("onEpisodeFinished lib=${libraries.getOrNull(libIndex)?.name} show=[$showName] ep=$episodeIndex/${episodes.size}")
+        if (!ShowEndGate.isLastEpisode(episodeIndex, episodes.size)) {
+            playNextEpisode()
             return
         }
-        // 全剧播完 → 下一部剧（用缓存的剧列表，不再问 NAS）
+        showShowFinished()
+    }
+
+    /**
+     * 切到下一集。
+     *
+     * @return false = 已经是最后一集（没有下一集可切），由调用方决定走剧终页还是跳过
+     */
+    private fun playNextEpisode(): Boolean {
+        if (episodeIndex + 1 >= episodes.size) return false
+        val libNow = libraries.getOrNull(libIndex)
+        episodeIndex++
+        // 下一集自己的续播点，别用 0 把它抹掉（见 [autoAdvanceStartMs]）。
+        // `libNow` 为空（库还没就绪）时按 0 处理：宁可从头，也不要拿错库的记录去 seek。
+        playEpisode(autoAdvanceStartMs(libNow?.name.orEmpty(), showName, episodeIndex))
+        return true
+    }
+
+    /**
+     * 整部剧播完了：显示剧终页，倒计时结束（或按 OK）从第 1 集重播。
+     *
+     * 老行为是直接换下一部剧。为什么改：老人看完一部剧后，电视自己跳到另一部剧上，
+     * 最容易让人以为「坏了/串台了」；而「本剧已经播完、10 秒后重头播放」既解释了
+     * 发生了什么，又不用按任何键就能接着看 —— 和「一集反复播」是同一个取向。
+     */
+    private fun showShowFinished() {
+        if (showEndScreen.isShowing()) return
+        if (episodes.isEmpty()) return
+        // 只有点播才有剧终页；直播的「播完」走引擎的断流重连（见 PlaybackMode.onCompletion）
+        if (libraries.getOrNull(libIndex) !is Library.Video) return
+        val now = System.currentTimeMillis()
+        showEndGate.show(now)
+        showEndScreen.show(
+            showName,
+            episodes.size,
+            showEndGate.secondsLeft(now),
+            showEndGate.remainingFraction(now),
+        )
+        hud.dismiss()
+        renderHud()
+        hideOverlay()
+        main.removeCallbacks(endTick)
+        main.postDelayed(endTick, END_TICK_MS)
+        trace("剧终页：《$showName》全 ${episodes.size} 集播完，${ShowEndGate.DEFAULT_TOTAL_MS / 1000} 秒后重播")
+    }
+
+    /** 撤掉剧终页。导航、故障、配置页、重新起播都要先走这里，别让倒计时在背后重播。 */
+    private fun stopShowEnd(why: String) {
+        if (!showEndScreen.isShowing()) return
+        main.removeCallbacks(endTick)
+        showEndScreen.stop()
+        trace("剧终页收起：$why")
+    }
+
+    /** 剧终页到点/按 OK：回到这部剧第 1 集开头重播。 */
+    private fun replayShowFromStart() {
+        stopShowEnd("重头播放")
+        if (episodes.isEmpty()) return
+        episodeIndex = 0
+        playEpisode(0L)
+    }
+
+    /**
+     * 单集文件损坏（[onError] 的 fatal 分支）：3 秒后跳过。
+     *
+     * 不走剧终页：这不是「播完了」，而是「这一集打不开」。最后一集坏了仍按老规矩换下一部剧 ——
+     * 否则会把一次读取失败说成「本剧已经播完」，还会立刻从头再撞同一个坏文件。
+     */
+    private fun skipBrokenEpisode() {
+        trace("单集损坏跳集 lib=${libraries.getOrNull(libIndex)?.name} show=[$showName] ep=$episodeIndex/${episodes.size}")
+        if (playNextEpisode()) return
+        // 最后一集坏了 → 老行为：换下一部剧
+        val libNow = libraries.getOrNull(libIndex)
         val lib = libNow as? Library.Video ?: run {
             playEpisode(0L)
             return
         }
-        // ⚠️ 这里**不能**直接去问 NAS：本函数是从 ijkplayer 的 onCompletion 回调
+        // ⚠️ 这里**不能**直接去问 NAS：本函数是从 ijkplayer 的 onError 回调
         // （经 onMain 回主线程）进来的，在这上面做 SMB = 网络调用占着 UI 线程，
         // 实测能卡住好几秒（慢 NAS 上就是 ANR）。缓存里有就直接用，没有才让 IO 线程去查。
         val cached = showsFromCache(lib)
@@ -2042,14 +2152,14 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback, PlaybackEngine
         }
     }
 
-    /** 换到 [list] 里 [showName] 的下一部剧；列表为空就原地重播这一集。 */
+    /** 换到 [list] 里 [showName] 的下一部剧；列表为空就原地重播这一集（只在最后一集损坏时走）。 */
     private fun advanceToNextShow(lib: Library.Video, list: List<String>) {
         if (list.isEmpty()) {
             playEpisode(autoAdvanceStartMs(lib.name, showName, episodeIndex))
             return
         }
         // ⚠️ 先把列表落到 [shows] 上：`playShow` 是按 [shows] 找剧的，而这条路可能是
-        // IO 线程现扫出来的（[onEpisodeFinished] 里那条），以前没有回写字段 ——
+        // IO 线程现扫出来的（[skipBrokenEpisode] 里那条），以前没有回写字段 ——
         // 字段为空时 `playShow` 第一行就 return，屏幕上什么都不发生：
         // 「上一集播完，下一集直接黑屏」的又一条静默死路。
         shows = list
@@ -2127,6 +2237,7 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback, PlaybackEngine
     }
 
     private fun playChannel() {
+        stopShowEnd("换直播频道")
         val ch = channels.getOrNull(channelIndex) ?: return
         // ⚠️ 直播这里原来**不查 Surface**（点播那条路是查的）。没有 Surface 时
         // ijkplayer 会建一个"收数据、不出画面"的解码器，之后再 setSurface 只能靠
@@ -2666,6 +2777,8 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback, PlaybackEngine
     /** 真正把故障页摆到屏幕上（开机页退场、或压够 [BOOT_FAULT_GRACE_MS] 之后）。 */
     private fun presentFault(message: String, retry: Boolean, keepHud: Boolean) {
         main.removeCallbacks(retryTick)
+        // 故障要说的话比剧终页重要：收掉倒计时，别在故障页背后重播
+        stopShowEnd("故障页")
         hideOverlay()
         switchFlash.notifyFault()
         if (!keepHud) {
@@ -2783,7 +2896,7 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback, PlaybackEngine
                 val kind = PlaybackMode.of(libraries.getOrNull(libIndex))
                 if (PlaybackMode.canAutoAdvance(kind, engine.durationMs())) {
                     showFault(null)
-                    onEpisodeFinished()
+                    skipBrokenEpisode()
                 } else {
                     // ⚠️ 以前这里只写了一行日志：`showFault(null)` 把屏幕清空，
                     // 又没有重试、又不跳集 —— 用户看到的是一片黑，什么提示都没有，
@@ -2926,8 +3039,19 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback, PlaybackEngine
         startPlayback()
     }
 
+    override fun onResume() {
+        super.onResume()
+        // 剧终页的倒计时在后台不空转：回到前台接着走（如果已经过了 10 秒，下一拍就重播）
+        if (showEndScreen.isShowing()) {
+            main.removeCallbacks(endTick)
+            main.post(endTick)
+        }
+    }
+
     override fun onPause() {
         super.onPause()
+        // 退到后台就先冻住剧终页的倒计时，别在用户看不见的时候把片子重新开起来
+        main.removeCallbacks(endTick)
         // 关电视/切后台：不管离上次写盘多久，立刻写一条。
         // 直播、故障页、还没起播时 [spot] 是 null（见 [Spot]），saveRecord 会直接返回；
         // 进度问不出来时也不写（0 是「不知道」，写下去就是把记录抹了）——
@@ -2943,6 +3067,7 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback, PlaybackEngine
         runCatching { playerHandler.removeCallbacksAndMessages(null) }
         runCatching { switchFlash.stop() }
         runCatching { bootScreen.stop() }
+        runCatching { showEndScreen.stop() }
         runCatching { hud.dismiss() }
         runCatching { main.removeCallbacks(stallWatchdog) }
         runCatching { disarmLivenessWatchdog() }
@@ -2992,6 +3117,9 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback, PlaybackEngine
         // （纯函数，有单测）；这里不再留一份同名常量，免得两处各改一半。
 
         private const val HUD_TICK_MS = 200L
+
+        /** 剧终页进度条的刷新间隔：10Hz 足够平滑，又不至于让电视的 CPU 一直转。 */
+        private const val END_TICK_MS = 100L
 
         /** 等网络时的问询间隔：开机时 Wi-Fi 通常几秒就好，500ms 内接上就能立刻起播。 */
         private const val NETWORK_POLL_MS = 500L
