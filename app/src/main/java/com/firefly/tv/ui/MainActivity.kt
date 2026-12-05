@@ -227,7 +227,7 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback, PlaybackEngine
     /** 整部剧播完后的剧终页倒计时（纯逻辑，见 [ShowEndGate]）。 */
     private val showEndGate = ShowEndGate()
 
-    /** 方向键 400ms 防抖：老人容易连按，而每次换库都可能是一轮 SMB 列目录。 */
+    /** 方向键 800ms 防抖：老人容易连按，而每次换库都可能是一轮 SMB 列目录。 */
     private val navGuard = KeyGuard()
 
     private var currentTitle: String = ""
@@ -1042,7 +1042,7 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback, PlaybackEngine
     }
 
     /**
-     * 方向键统一入口：首次按下先过 400ms 防抖。
+     * 方向键统一入口：首次按下先过 800ms 防抖。
      * 长按连发在 dispatchKeyEvent 里已经吞掉，这里只处理 ACTION_DOWN。
      */
     private inline fun consume(event: KeyEvent, action: () -> Unit): Boolean {
