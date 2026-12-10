@@ -173,7 +173,7 @@ TextureView，4K 解码和送显风险很大。过渡页只动普通 View，不�
 
 ## 安装（预构建包）
 
-每个版本的 Release **只放本版本**的 APK，文件名带版本号（当前 `FireflyTV-v1.2.1.apk` / versionCode 10）：
+每个版本的 Release **只放本版本**的 APK，文件名带版本号（当前 `FireflyTV-v2.0.0.apk` / versionCode 13）：
 
 1. 从本仓库的 Release 页面下载对应版本的 `FireflyTV-v<版本>.apk`。
 2. U 盘拷到电视 → 电视文件管理里安装；或手机电视助手局域网推送。
@@ -183,7 +183,7 @@ TextureView，4K 解码和送显风险很大。过渡页只动普通 View，不�
 同一把签名。不要卸载 —— 卸载会清掉配置和观看记录；先确认构建用的是电视上那把
 debug keystore，再重新出包。
 
-回滚：到上一版 `v1.2.0` 的 Release 下载 `FireflyTV-v1.2.0.apk`（本地留档 `firefly-apk/firefly-tv-1.2.0.apk`），或从 tag `v1.2.0` 重新构建。**回滚到更旧的 `versionCode` 属于降级安装**：电视用 U 盘安装会要求先卸载（会清掉配置和观看记录），或者用 `adb install -d` 降级安装。回滚前先保留旧版 APK，再决定是否接受清数据。**本版 Release 里不会重复放上一版 APK。**
+回滚：到上一版 `v1.2.1` 的 Release 下载 `FireflyTV-v1.2.1.apk`（本地留档 `firefly-apk/firefly-tv-1.2.1.apk`），或从 tag `v1.2.1` 重新构建。**回滚到更旧的 `versionCode` 属于降级安装**：电视用 U 盘安装会要求先卸载（会清掉配置和观看记录），或者用 `adb install -d` 降级安装。回滚前先保留旧版 APK，再决定是否接受清数据。**本版 Release 里不会重复放上一版 APK。**
 
 ## 首次配置
 
@@ -282,7 +282,7 @@ debug keystore，再重新出包。
 # 离线 / 受限网络下直接用本地缓存的 Gradle 8.11.1（能联网时用 .\gradlew 即可）
 .\build.ps1                      # 打 debug APK（模拟器用）
 .\build.ps1 assembleRelease      # 打正式包（电视用）
-.\build.ps1 testDebugUnitTest    # 单元测试（322 项：农历/节气/缓存/导航/按键反馈/开机页/换库过渡页/半透明翻页/按键防抖/剧终页倒计时/起播宽限/硬解起播判据/格式判定/解码策略/渲染通路/moov 改写/数据源约定/观看记录/天气策略/界面缩放/选码与 10bit 防线/帧率归因/媒体库结构/直播断流判据/错误策略/按键透传与标题策略）
+.\build.ps1 testDebugUnitTest    # 单元测试（338 项：农历/节气/缓存/导航/按键反馈/开机页/换库过渡页/半透明翻页/按键防抖/剧终页倒计时/起播宽限/硬解起播判据/格式判定/解码策略/软解降级守卫/渲染通路/moov 改写/数据源约定/SMB 会话失效识别/观看记录/天气策略/界面缩放/选码与 10bit 防线/帧率归因/媒体库结构/直播断流判据/错误策略/按键透传与标题策略）
 .\build.ps1 connectedDebugAndroidTest   # 插桩测试（60 项：播放桥接/硬解通路/解码真值/编解码能力探测/轨道探针/配置页/真 NAS 联调/格式实测/SMB 吞吐/直播失败可见性/天气解析）
 ```
 
@@ -392,11 +392,11 @@ python .\scripts\smb-diag.py --limit 10 --probe 8
 | 项 | 值 |
 | :--- | :--- |
 | 目录 | `firefly-tv`（展示名 FireflyTV） |
-| 当前版本 | 1.2.1（versionCode 10） |
+| 当前版本 | 2.0.0（versionCode 13） |
 | 包名 | `com.firefly.tv` |
 | 目标设备 | 长虹 CHiQ 43Q3T（Android 5.1，Cortex-A53，2GB RAM，4K 面板） |
 | 技术栈 | Kotlin + 原生 View + ijkplayer + smbj |
-| 架构（当前工作树） | `MainActivity` → `PlaybackController` + `ScreenHost` + `MediaRepository`；播放器为单线程 Actor（`firefly-engine`），播放/扫描使用两条独立 SMB 连接 |
+| 架构 | `MainActivity` → `PlaybackController` + `ScreenHost` + `MediaRepository`；播放器为单线程 Actor（`firefly-engine`），播放/扫描使用两条独立 SMB 连接 |
 | 最低版本 | Android 5.0（API 21） |
 
 ## 文档

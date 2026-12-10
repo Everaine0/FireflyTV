@@ -1,22 +1,19 @@
 # HANDOVER：构建、发布与维护记录
 
-最后更新：2026-12-05 ｜ 当前版本 1.2.1（versionCode 10）｜ code commit `6467412` ｜ tag `v1.2.1`
-
-> 当前工作树包含架构重做（MainActivity 分层、播放器单线程 Actor、双 SMB 连接等），
-> Release `v1.2.1` 仍是上一发布包；本轮构建产物未重新发版。
+最后更新：2026-12-10 ｜ 当前版本 2.0.0（versionCode 13）｜ tag `v2.0.0`
 
 ## 仓库与发布
 
 - Gitea：`<内网 Gitea 仓库>`（`everaine/firefly-tv`，分支 `main`）。
 - GitHub 镜像：`https://github.com/Everaine0/FireflyTV`（公开）；`main` 与 tags 同步，
-  Release `v1.2.1` 提供 `FireflyTV-v1.2.1.apk`：
-  `https://github.com/Everaine0/FireflyTV/releases/tag/v1.2.1`。
+  Release `v2.0.0` 提供 `FireflyTV-v2.0.0.apk`：
+  `https://github.com/Everaine0/FireflyTV/releases/tag/v2.0.0`。
   推送用 Windows Git Credential Manager 的 Everaine0 账号（token 不进仓库）。
-- Release：`v1.2.1`，资产 `FireflyTV-v1.2.1.apk`（24,760,910 B，
+- Release：`v2.0.0`，资产 `FireflyTV-v2.0.0.apk`（24,778,976 B，
+  SHA-256 `2e9a123731bfd16a6f6a19e29f6e11fc83fbd8e4399c6a2d3a4bf50d133436ba`）；
+  本地留档 `firefly-apk/firefly-tv-2.0.0.apk`（`firefly-apk/` 不入库）。
+- 回滚：到 `v1.2.1` 的 Release 下载 `FireflyTV-v1.2.1.apk`（24,760,910 B，
   SHA-256 `e8177d7ac5dc029d114d0184b3ee8986b53a41e99ea354b9390bf40a9477f223`）；
-  本地留档 `firefly-apk/firefly-tv-1.2.1.apk`（`firefly-apk/` 不入库）。
-- 回滚：到 `v1.2.0` 的 Release 下载 `FireflyTV-v1.2.0.apk`（24,760,911 B，
-  SHA-256 `6d69300abcac34f9e30cff1bac580a471c597b1f3cfab06fac1e47240d6ee245`）；
   本版 Release 不再重复上传上一版 APK。
 - 包名 `com.firefly.tv`；签名复用 Windows debug keystore
   （证书 SHA-256 `da14fe1d035dff9284bbbbbd91715d98c88aa10064b63fa36245bf67b4186272`）。
@@ -41,7 +38,7 @@ ANDROID_HOME='D:\AndroidSDK' WIN_ROOT='E:\firefly-build' \
 - JDK：`C:\Program Files\Microsoft\jdk-17.0.18.8-hotspot`
 - SDK：`D:\AndroidSDK`（build-tools 36.1.0 / platforms 34）
 - Gradle：`%USERPROFILE%\.gradle\wrapper\dists\gradle-8.11.1-bin\...`
-- 验证结果：322 项单测 0 失败；debug / androidTest / release（R8）构建正常。
+- 验证结果：338 项单测（31 个测试类）0 失败；debug / androidTest / release（R8）构建正常。
 - `scripts/win-build.sh` 在 WSL 侧先建 `build/apk`，否则 `.bat` 的产物回拷会静默失败；
   该脚本有可执行位（755），其余脚本按 README 用 `bash scripts/xxx.sh` 调用。
 
@@ -91,12 +88,12 @@ GitHub 全量 clone `Bilibili/FFmpeg` 太慢（十几分钟还没完），改用
 
 ## 测试与验证
 
-- 单测：`testDebugUnitTest` 322 项，0 失败（2026-12 架构重做后；新增播放错误策略、
-  按键透传/标题/天气缓存策略、多季路径、除夕、FF2 缓存等用例）。
+- 单测：`testDebugUnitTest` 338 项（31 个测试类），0 失败（2026-12 架构重做与全面审查修复后；新增播放错误策略、
+  按键透传/标题/天气缓存策略、多季路径、除夕、FF2 缓存、API 22 反射识别、软解降级守卫与节气精度用例）。
 - 架构：`MainActivity` 为薄壳，下面是 `PlaybackController` + `ScreenHost` + `MediaRepository`；
-  `IjkPlaybackEngine` 是单线程 Actor，播放与扫描使用两条独立 SMB 连接。TTS 与字幕已删除。
-- Release APK：`versionCode 10 / versionName 1.2.1`，minSdk 21 / targetSdk 34，
-  native-code 三个 ABI，debug 签名；AVD API 22/x86 安装启动正常（开机页版本号已是 1.2.1）。
+  `IjkPlaybackEngine` 是单线程 Actor，播放与扫描使用两条独立 SMB 连接。TTS 与字幕已删除；已移除 `CATEGORY_HOME` 主屏抢占，保留标准 `BOOT_COMPLETED` 自启。
+- Release APK：`versionCode 13 / versionName 2.0.0`，minSdk 21 / targetSdk 34，
+  native-code 三个 ABI，debug 签名；长虹 43Q3T 真机 2.0.0-rc2 实测通过。
 - 模拟器实测（AVD，NAS 指向不可达地址）：
   - 1.1.2（基线）：开机页约 8 秒后被故障页顶掉，随后「故障页 → 纯黑 10 秒 → 故障页」循环；
   - 1.1.3：开机页一直留着，状态行写「连接超时，检查地址和网络」，连续 3 次重试失败
@@ -157,10 +154,10 @@ AVD：`firefly_tv`（API 22 / x86 / 1920×1080 / density 320）。安装：
 
 ## 回滚
 
-- 回滚资产：`firefly-apk/firefly-tv-1.2.0.apk`（1.2.0 / versionCode 9，SHA-256 `6d69300abcac34f9e30cff1bac580a471c597b1f3cfab06fac1e47240d6ee245`）；Gitea/GitHub 的 `v1.2.0` Release 提供同名版本化资产 `FireflyTV-v1.2.0.apk`。
-- 从 tag `v1.2.0` 重建：同一份 AAR、同一把 debug keystore，`versionCode 9`。
-- 1.2.1 覆盖 1.2.0 是升级；回滚到 1.2.0 是降级，电视 U 盘安装需要先卸载
-  （会清配置和观看记录），或用 adb `install -d`。所以回滚前先保留 1.2.0 的 APK，再决定。
+- 回滚资产：`firefly-apk/firefly-tv-1.2.1.apk`（1.2.1 / versionCode 10，SHA-256 `e8177d7ac5dc029d114d0184b3ee8986b53a41e99ea354b9390bf40a9477f223`）；Gitea/GitHub 的 `v1.2.1` Release 提供同名版本化资产 `FireflyTV-v1.2.1.apk`。
+- 从 tag `v1.2.1` 重建：同一份 AAR、同一把 debug keystore，`versionCode 10`。
+- 2.0.0 覆盖 1.2.1 / 2.0.0-rc2 是升级；回滚到 1.2.1 是降级，电视 U 盘安装需要先卸载
+  （会清配置和观看记录），或用 adb `install -d`。所以回滚前先保留 1.2.1 的 APK，再决定。
 - 不要换签名：换签名会 `INSTALL_FAILED_UPDATE_INCOMPATIBLE`，卸载会丢配置和记录。
 
 ## 已知坑（按重要性）

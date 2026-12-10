@@ -1,6 +1,6 @@
 # FireflyTV 设计说明（当前状态）
 
-> 更新：2026-12 ｜ 目标版本：1.2.1（versionCode 10），当前工作树包含架构重做
+> 更新：2026-12 ｜ 目标版本：2.0.0（versionCode 13）
 > 本文只描述**现在代码实际怎么做**。历史故障的复现过程、实测数据和源码核对结论全部在
 > [`docs/DEVLOG.md`](DEVLOG.md)，不再在这里重复。
 
@@ -241,7 +241,7 @@ ANDROID_HOME='D:\AndroidSDK' WIN_ROOT='E:\firefly-build' \
   scripts/win-build.sh testDebugUnitTest assembleDebug assembleDebugAndroidTest assembleRelease
 ```
 
-- 当前工作树：**322 项单元测试，0 失败**；debug、androidTest、release（R8）均能构建。
+- 当前工作树：**338 项单元测试，0 失败**；debug、androidTest、release（R8）均能构建。
 - 单元测试覆盖：农历/节气/除夕、缓存、扫描、导航、按键、开机页/过渡页/剧终页门控、
   起播宽限、硬件选码/错误策略、moov、观看记录、天气策略、UI 缩放、播放错误策略、
   按键透传与标题/天气缓存策略。
