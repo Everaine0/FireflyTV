@@ -4,7 +4,7 @@
 
 - Completed full architecture overhaul + post-review P0/P1 fixes (UI `detachFromParent` rebuild fix, API 22 `parameterTypes.isEmpty()` fix, `IjkPlaybackEngine` Actor FIFO `attach`/`setMuted`/native codec callback/gen-guarded `onLiveRetry`/`canFallbackToSoftware` guard/isolated `release()`, `PlaybackController` live `armStallWatchdog` + `destroyed` & config guards + `KEYCODE_MUTE`, `MediaRepository` `dead` flag + `SmbStore.drop()`, `ConfigServer` cancel guard, `Lunar` bisection sign).
 - Built Release test APK at `versionCode = 11` / `versionName = "2.0.0-rc1"` (no git tag yet): `build/apk/app-release.apk` & `firefly-apk/firefly-tv-2.0.0-rc1.apk` (31 suites / 338 unit tests green).
-- Unverified on real Changhong 43Q3T TV / real NAS: runtime playback, display-mode `ui.refresh()` rebuild, Surface re-attach after Diag→Config maintenance re-entry, LIVE boot mute/unmute & live stall recovery, volume/mute passthrough, `CATEGORY_HOME` launcher behavior, multi-season playback, and instrumentation tests.
+- Unverified on real Changhong 43Q3T TV / real NAS: runtime playback, display-mode `ui.refresh()` rebuild, Surface re-attach after Diag→Config maintenance re-entry, LIVE boot mute/unmute & live stall recovery, volume/mute passthrough, multi-season playback, and instrumentation tests. (`CATEGORY_HOME` launcher filter removed to avoid trapping users out of system settings/other apps.)
 
 ## Notes & gotchas
 
