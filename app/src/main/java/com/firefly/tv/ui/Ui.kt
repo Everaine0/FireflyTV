@@ -3,11 +3,23 @@ package com.firefly.tv.ui
 import android.content.Context
 import android.util.DisplayMetrics
 import android.util.TypedValue
+import android.view.View
 import android.view.ViewGroup
 import android.widget.LinearLayout
 import android.widget.TextView
 import kotlin.math.min
 import kotlin.math.roundToInt
+
+/**
+ * 把 View 从旧父容器上摘下来。
+ *
+ * 覆盖页里的子 View 大多是字段（只 new 一次），而每次重建又会 new 一批局部容器。
+ * `removeAllViews()` 只清直接子 View，字段仍挂在旧容器上；再 `addView` 到新容器
+ * 就会抛 `IllegalStateException: child already has a parent`。所以重建前统一走这里。
+ */
+internal fun View.detachFromParent() {
+    (parent as? ViewGroup)?.removeView(this)
+}
 
 /**
  * 界面缩放：**按「逻辑分辨率 / 系统声明的 density」校正**，不直接信 density。

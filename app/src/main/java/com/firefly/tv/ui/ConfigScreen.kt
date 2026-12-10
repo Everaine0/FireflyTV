@@ -38,6 +38,12 @@ class ConfigScreen(context: Context) : FrameLayout(context) {
      * 而 TextView 的字号像素值缓存在 TextPaint 里，不重设就一直是旧尺寸。
      */
     private fun build() {
+        // 这四个 View 是字段（只 new 一次），重建前必须先从旧 col 上摘下，
+        // 否则 addView 到新 col 会抛 "child already has a parent"。
+        qrView.detachFromParent()
+        titleView.detachFromParent()
+        urlView.detachFromParent()
+        hintView.detachFromParent()
         removeAllViews()
 
         // 这三个是字段（只 new 一次），重搭时必须重新换算字号。

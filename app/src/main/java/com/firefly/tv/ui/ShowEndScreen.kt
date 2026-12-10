@@ -158,6 +158,14 @@ class ShowEndScreen(context: Context) : FrameLayout(context) {
     }
 
     private fun build() {
+        // 字段子 View 先离开旧 col（局部容器）：removeAllViews() 不会把字段解下来，
+        // 再 addView 到新 col 会抛 "child already has a parent"。
+        showNameView.detachFromParent()
+        title.detachFromParent()
+        countdown.detachFromParent()
+        hint.detachFromParent()
+        total.detachFromParent()
+        bar.detachFromParent()
         removeAllViews()
         background = GradientDrawable(
             GradientDrawable.Orientation.TOP_BOTTOM,

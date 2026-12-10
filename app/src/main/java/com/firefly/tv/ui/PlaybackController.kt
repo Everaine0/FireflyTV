@@ -42,6 +42,15 @@ class PlaybackController(
 
     private val main = Handler(Looper.getMainLooper())
 
+    /**
+     * Activity 已销毁。
+     *
+     * 播放器的回调都经主线程 Handler 投递，而 `destroy()` 里也会清一次队列；
+     * 两者之间仍有窗口（尤其 400ms 的配置保存回调和引擎线程的回调），
+     * 迟到的回调会把已销毁的界面/引擎重新拉起来。所有回调入口先看它。
+     */
+    private var destroyed = false
+
     // ---- 单一会话代次 + 命名定时任务 ----
     private var sessionGen: Long = 0L
     private val timerGen = HashMap<Runnable, Long>()
@@ -76,6 +85,10 @@ class PlaybackController(
             for (task in timerGen.keys.toList()) main.removeCallbacks(task)
             timerGen.clear()
         }
+        // 开机页 5 秒缓冲期里被上一批 retryTick 触发的 startPlayback 会走到这里：
+        // 只撤回调不清原因的话，pendingBootFault 会永远残留，
+        // 之后的故障就再也不调度 bootFaultCommit 了（用户看到故障页永远不出现）。
+        pendingBootFault = null
     }
 
     private fun now() = SystemClock.elapsedRealtime()
@@ -189,6 +202,7 @@ class PlaybackController(
     }
 
     fun surfaceCreated(holder: SurfaceHolder) {
+        if (destroyed) return
         engine.attach(holder.surface)
         launchPendingEpisode()
     }
@@ -216,6 +230,7 @@ class PlaybackController(
     }
 
     fun destroy() {
+        destroyed = true
         saveRecord(force = true)
         main.removeCallbacksAndMessages(null)
         timerGen.clear()
@@ -372,6 +387,9 @@ class PlaybackController(
     }
 
     private fun onConfigured() {
+        // 配置页已经关掉（用户双击设置键取消、或页面已销毁）时，400ms 后才到的
+        // 保存回调不能再把播放链路重新拉起来。
+        if (destroyed || !screen.isConfigShowing()) return
         closeConfigServer()
         repo.clearInMemoryCache()
         // 配置页保存时已经删过一次；这里再删一次，挡住「保存前发出的扫描在保存后落盘」
@@ -1109,7 +1127,7 @@ class PlaybackController(
             }
             Log.w(TAG, "起播 ${waited}ms 还没出首帧，判定卡死，走故障页重试")
             trace("stallWatchdog 卡死 ${waited}ms")
-            onError("这个视频打不开，正在换下一个", fatal = false)
+            onError(stallFaultMessage(libraries.getOrNull(libIndex) is Library.Live), fatal = false)
         }
     }
 
@@ -1258,28 +1276,35 @@ class PlaybackController(
         prepared = false
         audioStarted = false
         pendingAudioCheck = null
-        armStartupWatchdog()
+        // 直播也要用**起播**看门狗（会清零 gotFirstFrame 并重新计时）；
+        // armStartupWatchdog 在 handedOff=true 时直接短路，等于直播没有超时。
+        armStallWatchdog()
         beginStartGrace("live:$url")
         showStarting(name)
         engine.setMode(PlaybackMode.Kind.LIVE)
-        engine.setLiveReconnect(true) { channels.getOrNull(channelIndex)?.url }
+        // 掉线地址用**本次起播的局部快照**：不能再回主线程集合里按 index 取，
+        // 否则引擎日后读到的是「当时切到哪个台」而不是「这次播的是哪个台」。
+        engine.setLiveReconnect(true) { url }
         engine.playUrl(url)
     }
 
     // ================= 播放器回调 =================
 
     override fun onPrepared(durationMs: Long) {
+        if (destroyed) return
         prepared = true
         showFault(null)
         disarmStartupWatchdog()
     }
 
     override fun onAudioStarted() {
+        if (destroyed) return
         audioStarted = true
         Log.i(TAG, "音频已出声（AUDIO_RENDERING_START）")
     }
 
     override fun onCompletion() {
+        if (destroyed) return
         val kind = PlaybackMode.of(libraries.getOrNull(libIndex))
         val dur = engine.durationMs()
         trace("onCompletion lib=${libraries.getOrNull(libIndex)?.name} duration=${dur}ms")
@@ -1313,6 +1338,7 @@ class PlaybackController(
         WatchHistory.autoAdvanceResumeMs(history.find(lib, show), epIndex)
 
     override fun onError(friendlyMessage: String, fatal: Boolean) {
+        if (destroyed) return
         val elapsed = (now() - graceAt).coerceAtLeast(0L)
         if (StartupGrace.shouldRetry(!gotFirstFrame, graceAttempts, elapsed)) {
             graceAttempts++
@@ -1356,6 +1382,7 @@ class PlaybackController(
     }
 
     override fun onFirstFrame() {
+        if (destroyed) return
         gotFirstFrame = true
         onFirstFrameRendered()
     }
@@ -1393,12 +1420,15 @@ class PlaybackController(
     }
 
     override fun onDecoderFallback(reason: String) {
+        if (destroyed || screen.isConfigShowing()) return
         Log.w(TAG, "硬解退回软解：$reason")
         trace("onDecoderFallback（$reason）看门狗重新起算")
         armStallWatchdog()
     }
 
     override fun onLiveRetry(attempt: Int, url: String?) {
+        if (destroyed) return
+        if (!shouldShowLiveRetry(screen.isConfigShowing(), libraries.getOrNull(libIndex) is Library.Live)) return
         trace("直播重连 第 $attempt 次：$url")
         val text = if (attempt <= LIVE_QUIET_RETRIES) "信号中断，正在重连…" else "这个频道暂时看不了，还在重试…"
         showFault(text, retry = false)
@@ -1847,6 +1877,8 @@ class PlaybackController(
     // ================= 音频焦点 =================
 
     fun onAudioFocusChange(focusChange: Int) {
+        // 维护配置页期间系统提示音不能把画面在背后重新拉起来；页面已销毁也一样。
+        if (destroyed || screen.isConfigShowing()) return
         val pos = engine.positionMs().takeIf { WatchHistory.usablePosition(it) } ?: lastKnownPos()
         when (val action = AudioFocusPolicy.decide(contentKind(), focusChange, pos)) {
             is AudioFocusPolicy.Action.Continue -> Unit
@@ -1943,7 +1975,10 @@ class PlaybackController(
         fun isVolumeKey(keyCode: Int): Boolean =
             keyCode == KeyEvent.KEYCODE_VOLUME_UP ||
                 keyCode == KeyEvent.KEYCODE_VOLUME_DOWN ||
-                keyCode == KeyEvent.KEYCODE_VOLUME_MUTE
+                keyCode == KeyEvent.KEYCODE_VOLUME_MUTE ||
+                // 有些遥控器/VOLUME_MUTE 走的是 KEYCODE_MUTE（系统静音），
+                // 两者都必须放行，否则老人按静音键会被应用吃掉，以为电视坏了。
+                keyCode == KeyEvent.KEYCODE_MUTE
 
         fun isDirectionKey(keyCode: Int): Boolean =
             keyCode == KeyEvent.KEYCODE_DPAD_LEFT ||
@@ -1955,6 +1990,14 @@ class PlaybackController(
             keyCode == KeyEvent.KEYCODE_INFO ||
                 keyCode == KeyEvent.KEYCODE_MENU ||
                 keyCode == KEYCODE_SETTINGS
+
+        /** 起播超时的故障文案：直播不能叫用户「换下一个」，那会像在自动换台。 */
+        fun stallFaultMessage(live: Boolean): String =
+            if (live) "这个频道暂时看不了，正在重试" else "这个视频打不开，正在换下一个"
+
+        /** 直播重连提示能不能上屏：配置页盖着、或已经不直播时都不该再弹。 */
+        fun shouldShowLiveRetry(configShowing: Boolean, live: Boolean): Boolean =
+            !configShowing && live
 
         fun formatDisplayTitle(show: String, episodeIndex: Int, episodeCount: Int): String {
             val base = Scanner.displayName(show)

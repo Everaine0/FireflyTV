@@ -31,6 +31,15 @@ class ConfigServer(
     private var server: ServerSocket? = null
     private var thread: Thread? = null
 
+    /**
+     * 外部已经叫停（取消配置/页面销毁）。
+     *
+     * 保存成功后是服务**自己**在 400ms 后关服并回调 [onSaved]；如果这 400ms 里
+     * 用户已经双击设置键取消、或 Activity 销毁，就不能再把播放链路拉起来。
+     */
+    @Volatile
+    private var cancelled = false
+
     val token: String = randomToken()
     var port: Int = 0
         private set
@@ -58,6 +67,12 @@ class ConfigServer(
     }
 
     fun stop() {
+        cancelled = true
+        stopSocket()
+    }
+
+    /** 只关 socket，不动「已被外部取消」这个语义（保存后的自关服走这里）。 */
+    private fun stopSocket() {
         runCatching { server?.close() }
         server = null
         thread = null
@@ -207,10 +222,12 @@ class ConfigServer(
             Config.Weather(p["wkey"].orEmpty(), p["wloc"].orEmpty()),
         )
         Config.setConfigured(ctx, true)
-        // 先回包再关服，否则手机会看到连接被重置
+        // 先回包再关服，否则手机会看到连接被重置。
+        // 400ms 内被外部 stop() 取消（用户又双击设置键/页面销毁）就不再回调 onSaved。
         Thread {
             Thread.sleep(400)
-            stop()
+            if (cancelled) return@Thread
+            stopSocket()
             onSaved()
         }.apply { isDaemon = true }.start()
         return result(smb, weather)

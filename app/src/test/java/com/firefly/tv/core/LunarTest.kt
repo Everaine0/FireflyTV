@@ -219,6 +219,99 @@ class LunarTest {
     }
 
     @Test
+    fun `跨午夜附近的节气不偏差一天`() {
+        // 这一组都是交节时刻离午夜不到半小时到一小时的节气（例如 2024 大雪 23:07、
+        // 2025 冬至 22:56、2026 雨水 23:39）。二分夹逼方向写反时结果会偏十几分钟甚至
+        // 一天，最先在这些日子上暴露。期望值对照公开万年历。
+        val cases = listOf(
+            Triple(2024, 12 to 6, "大雪"),
+            Triple(2024, 12 to 21, "冬至"),
+            Triple(2024, 7 to 6, "小暑"),
+            Triple(2025, 5 to 21, "小满"),
+            Triple(2025, 8 to 23, "处暑"),
+            Triple(2025, 12 to 21, "冬至"),
+            Triple(2026, 2 to 18, "雨水"),
+            Triple(2026, 6 to 5, "芒种"),
+            Triple(2026, 4 to 5, "清明"),
+            Triple(2026, 8 to 7, "立秋"),
+        )
+        val wrong = ArrayList<String>()
+        for ((year, md, term) in cases) {
+            val actual = infoOf(year, md.first, md.second).term
+            if (actual != term) wrong += "$year-${md.first}-${md.second} 期望 $term 实际 $actual"
+        }
+        assertEquals("跨午夜节气日期对不上：\n" + wrong.joinToString("\n"), 0, wrong.size)
+
+        // 隔天必须不是同一个节气：只断言命中日不够，偏一天时两边会同时成立
+        val neighbors = listOf(
+            Triple(2024, 12 to 5, "大雪"),
+            Triple(2024, 12 to 7, "大雪"),
+            Triple(2025, 12 to 20, "冬至"),
+            Triple(2025, 12 to 22, "冬至"),
+            Triple(2026, 2 to 17, "雨水"),
+            Triple(2026, 2 to 19, "雨水"),
+        )
+        for ((year, md, term) in neighbors) {
+            val info = infoOf(year, md.first, md.second)
+            assertNull("$year-${md.first}-${md.second} 不该是 $term", info.term)
+        }
+    }
+
+    @Test
+    fun `三年全部节气与万年历逐日一致`() {
+        // 24 节气 × 3 年：任何一个夹逼/递推错误都会让某个日期偏一天。
+        val terms = arrayOf(
+            "小寒", "大寒", "立春", "雨水", "惊蛰", "春分", "清明", "谷雨",
+            "立夏", "小满", "芒种", "夏至", "小暑", "大暑", "立秋", "处暑",
+            "白露", "秋分", "寒露", "霜降", "立冬", "小雪", "大雪", "冬至",
+        )
+        val expected = mapOf(
+            2024 to intArrayOf(
+                6, 20, 4, 19, 5, 20, 4, 19, 5, 20, 5, 21, 6, 22, 7, 22, 7, 22, 8, 23, 7, 22, 6, 21,
+            ),
+            2025 to intArrayOf(
+                5, 20, 3, 18, 5, 20, 4, 20, 5, 21, 5, 21, 7, 22, 7, 23, 7, 23, 8, 23, 7, 22, 7, 21,
+            ),
+            2026 to intArrayOf(
+                5, 20, 4, 18, 5, 20, 5, 20, 5, 21, 5, 21, 7, 23, 7, 23, 7, 23, 8, 23, 7, 22, 7, 22,
+            ),
+        )
+        val months = intArrayOf(1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12)
+        val wrong = ArrayList<String>()
+        for ((year, days) in expected) {
+            for (i in terms.indices) {
+                val actual = infoOf(year, months[i], days[i]).term
+                if (actual != terms[i]) wrong += "$year-${months[i]}-${days[i]} 期望 ${terms[i]} 实际 $actual"
+            }
+        }
+        assertEquals("节气日期对不上：\n" + wrong.joinToString("\n"), 0, wrong.size)
+    }
+
+    @Test
+    fun `节气求解收敛到精确时刻而不是夹逼边界`() {
+        // 直接量「解出来的黄经与目标的残差」。夹逼方向写反时解会停在 0.01 天的边界上，
+        // 残差约 0.01°（十几分钟）；正确收紧后应该在双精度噪声量级。
+        val bad = ArrayList<String>()
+        for (year in intArrayOf(2024, 2025, 2026)) {
+            for (i in 0 until 24) {
+                val residual = Lunar.debugTermResidualDeg(year, i)
+                if (residual > 1e-3) bad += "$year 第 ${i + 1} 个节气 残差 ${residual}°"
+            }
+        }
+        assertEquals("节气二分没有收紧：\n" + bad.joinToString("\n"), 0, bad.size)
+
+        // 相邻节气间隔应该在 12–20 天之间：解错到隔壁节气时这一条会立刻暴露
+        val spacing = ArrayList<String>()
+        for (year in intArrayOf(2024, 2025, 2026)) {
+            for (i in 1 until 24) {
+                val gap = Lunar.debugTermJd(year, i) - Lunar.debugTermJd(year, i - 1)
+                if (gap < 12.0 || gap > 20.0) spacing += "$year 第 ${i + 1} 个节气间隔 ${gap} 天"
+            }
+        }
+        assertEquals("节气间隔不合理：\n" + spacing.joinToString("\n"), 0, spacing.size)
+    }
+
+    @Test
     fun `星期正确`() {
         // 2026-02-17 是星期二
         assertEquals("星期二", infoOf(2026, 2, 17).weekday)
