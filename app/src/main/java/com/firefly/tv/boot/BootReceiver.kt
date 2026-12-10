@@ -6,8 +6,8 @@ import android.content.Intent
 import com.firefly.tv.ui.MainActivity
 
 /**
- * 开机自启兜底（DESIGN §9 风险 1）。
- * 长虹「虹领金系统」可能拦截 CATEGORY_HOME 抢主屏，所以自启和默认桌面双保险。
+ * 开机自启（`BOOT_COMPLETED`）。
+ * 不再声明 `CATEGORY_HOME` 抢主屏，避免被设为默认桌面后无法操作电视原系统和其他应用。
  */
 class BootReceiver : BroadcastReceiver() {
 
