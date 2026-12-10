@@ -10,6 +10,7 @@ import android.graphics.RectF
 import android.graphics.Shader
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.os.SystemClock
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
@@ -87,7 +88,7 @@ class BootScreen(context: Context) : FrameLayout(context) {
         onDismiss: (BootGate.Exit) -> Unit,
     ) {
         this.onDismiss = onDismiss
-        statusAt = System.currentTimeMillis()
+        statusAt = SystemClock.elapsedRealtime()
         drawnAt = 0L
         exitReason = null
         visibleMs = 0L
@@ -118,7 +119,7 @@ class BootScreen(context: Context) : FrameLayout(context) {
      */
     fun setStatus(text: String, wakeHintAfter: Boolean = false) {
         status.text = text
-        statusAt = System.currentTimeMillis()
+        statusAt = SystemClock.elapsedRealtime()
         autoWakeHint = wakeHintAfter
     }
 
@@ -131,7 +132,7 @@ class BootScreen(context: Context) : FrameLayout(context) {
      */
     fun notifyFirstFrame(): Boolean {
         firstFrame = true
-        val now = System.currentTimeMillis()
+        val now = SystemClock.elapsedRealtime()
         val reason = BootGate.exitReason(
             now, BootGate.visibleAt(drawnAt, now), firstFrame = true, faultVisible = faultVisible,
         )
@@ -185,7 +186,7 @@ class BootScreen(context: Context) : FrameLayout(context) {
 
     private fun finish(reason: BootGate.Exit) {
         exitReason = reason
-        visibleMs = if (drawnAt > 0L) (System.currentTimeMillis() - drawnAt).coerceAtLeast(0L) else 0L
+        visibleMs = if (drawnAt > 0L) (SystemClock.elapsedRealtime() - drawnAt).coerceAtLeast(0L) else 0L
         val cb = onDismiss
         onDismiss = null
         cb?.invoke(reason)
@@ -199,7 +200,7 @@ class BootScreen(context: Context) : FrameLayout(context) {
      */
     override fun dispatchDraw(canvas: Canvas) {
         if (drawnAt == 0L) {
-            drawnAt = System.currentTimeMillis()
+            drawnAt = SystemClock.elapsedRealtime()
             // 「硬盘正在唤醒」那句也从这个时刻重新计，避免页面还没露面就到了
             statusAt = drawnAt
         }
@@ -209,7 +210,7 @@ class BootScreen(context: Context) : FrameLayout(context) {
     private val tick = object : Runnable {
         override fun run() {
             if (visibility != View.VISIBLE || dismissed) return
-            val now = System.currentTimeMillis()
+            val now = SystemClock.elapsedRealtime()
             // 没真正画过就不算等待；画过之后从露脸那一刻算
             val elapsed = BootGate.elapsedMs(now, BootGate.visibleAt(drawnAt, now))
 
@@ -251,6 +252,7 @@ class BootScreen(context: Context) : FrameLayout(context) {
     private fun build() {
         removeAllViews()
         content.removeAllViews()
+        bottom.removeAllViews()
         guide.removeAllViews()
         rows.clear()
 
@@ -292,6 +294,10 @@ class BootScreen(context: Context) : FrameLayout(context) {
 
         bottom.orientation = LinearLayout.VERTICAL
         bottom.gravity = Gravity.CENTER_HORIZONTAL
+        // 这几个 TextView 是字段（只 new 一次）：重排时必须重新按当前 Ui 换算字号，
+        // 否则电视切到 4K 显示模式后卡片和内边距都放大了，字还是旧尺寸。
+        ui.text(status, 30f)
+        ui.text(note, 22f)
         bottom.addView(status)
         bottom.addView(
             bar,
@@ -411,6 +417,25 @@ class BootScreen(context: Context) : FrameLayout(context) {
         private val ir = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0x2A3A50 }
         private val bottomPill = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0x2A3A50 }
 
+        // 20Hz 重绘：所有几何对象只分配一次，onDraw 里只 set 不 new。
+        private val bodyRect = RectF()
+        private val irRect = RectF()
+        private val pillRect = RectF()
+        private val chevronPath = Path()
+        private var bodyShader: LinearGradient? = null
+
+        override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+            super.onSizeChanged(w, h, oldw, oldh)
+            bodyShader = if (w > 0 && h > 0) {
+                LinearGradient(
+                    w * 0.10f, h * 0.02f, w * 0.90f, h * 0.98f,
+                    0xFF202C3E.toInt(), 0xFF0F1724.toInt(), Shader.TileMode.CLAMP,
+                )
+            } else {
+                null
+            }
+        }
+
         override fun onDraw(canvas: Canvas) {
             val w = width.toFloat()
             val h = height.toFloat()
@@ -421,16 +446,16 @@ class BootScreen(context: Context) : FrameLayout(context) {
             val right = w * 0.90f
             val bottom = h * 0.98f
             val radius = w * 0.18f
-            val bodyRect = RectF(left, top, right, bottom)
+            bodyRect.set(left, top, right, bottom)
 
-            shadow.setShadowLayer(w * 0.05f, 0f, h * 0.012f, 0x55000000)
-            canvas.drawRoundRect(bodyRect, radius, radius, shadow)
-            shadow.clearShadowLayer()
-
-            body.shader = LinearGradient(
-                left, top, right, bottom,
-                0xFF202C3E.toInt(), 0xFF0F1724.toInt(), Shader.TileMode.CLAMP,
+            // Android 5.1 的硬件 canvas 对 drawRoundRect + setShadowLayer 支持不好
+            // （会整块不画），所以用一层偏移的暗色圆角矩形代替模糊阴影。
+            canvas.drawRoundRect(
+                left + w * 0.012f, top + h * 0.012f, right + w * 0.012f, bottom + h * 0.012f,
+                radius, radius, shadow,
             )
+
+            body.shader = bodyShader
             canvas.drawRoundRect(bodyRect, radius, radius, body)
             body.shader = null
             stroke.strokeWidth = w * 0.009f
@@ -438,14 +463,10 @@ class BootScreen(context: Context) : FrameLayout(context) {
             canvas.drawRoundRect(bodyRect, radius, radius, stroke)
 
             // 顶部红外窗 + 底部一道细缝：够像遥控器即可，不堆装饰
-            canvas.drawRoundRect(
-                RectF(w * 0.36f, h * 0.055f, w * 0.64f, h * 0.070f),
-                h * 0.008f, h * 0.008f, ir,
-            )
-            canvas.drawRoundRect(
-                RectF(w * 0.40f, h * 0.885f, w * 0.60f, h * 0.897f),
-                h * 0.006f, h * 0.006f, bottomPill,
-            )
+            irRect.set(w * 0.36f, h * 0.055f, w * 0.64f, h * 0.070f)
+            canvas.drawRoundRect(irRect, h * 0.008f, h * 0.008f, ir)
+            pillRect.set(w * 0.40f, h * 0.885f, w * 0.60f, h * 0.897f)
+            canvas.drawRoundRect(pillRect, h * 0.006f, h * 0.006f, bottomPill)
 
             val cx = w * 0.5f
             val cy = h * 0.50f
@@ -492,19 +513,19 @@ class BootScreen(context: Context) : FrameLayout(context) {
         }
 
         private fun chevron(c: Canvas, x: Float, y: Float, dx: Float, dy: Float, size: Float) {
-            val path = Path()
+            chevronPath.reset()
             if (dx != 0f) {
                 // 外侧是尖端，开口朝圆心：左键指向左，右键指向右
-                path.moveTo(x - dx * size, y - size)
-                path.lineTo(x + dx * size, y)
-                path.lineTo(x - dx * size, y + size)
+                chevronPath.moveTo(x - dx * size, y - size)
+                chevronPath.lineTo(x + dx * size, y)
+                chevronPath.lineTo(x - dx * size, y + size)
             } else {
                 // 上键指向上，下键指向下
-                path.moveTo(x - size, y - dy * size)
-                path.lineTo(x, y + dy * size)
-                path.lineTo(x + size, y - dy * size)
+                chevronPath.moveTo(x - size, y - dy * size)
+                chevronPath.lineTo(x, y + dy * size)
+                chevronPath.lineTo(x + size, y - dy * size)
             }
-            c.drawPath(path, key)
+            c.drawPath(chevronPath, key)
         }
 
         private companion object {

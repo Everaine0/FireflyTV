@@ -61,7 +61,7 @@ interface PlaybackEngine {
          *
          * 用户实测到的现象就是这句话：「从电视[剧]换回直播，又卡住了」。
          * 现场是：频道 403 连不上，屏幕上是**上一个内容冻住的最后一帧**，
-         * 按键有反应（浮层、语音都正常），但画面永远不会变，
+         * 按键有反应（浮层都正常），但画面永远不会变，
          * 也没有任何提示 —— 看起来就是死机。
          *
          * 所以引擎必须把「我在重连」这件事说出来，让界面层至少能给用户一句话。
@@ -79,7 +79,7 @@ interface PlaybackEngine {
 
     fun detachSurface()
 
-    /** 打开 SMB 上的文件并从 [startMs] 起播。会阻塞进行 SMB 打开操作，请在后台线程调用。 */
+    /** 打开 SMB 上的文件并从 [startMs] 起播。请求立即返回，真正的 SMB 打开在引擎线程上执行。 */
     fun playSmb(cfg: Config.Smb, relativePath: String, startMs: Long)
 
     /** 从任意随机读字节源起播（测试用本地文件，将来也可用于 U 盘）。 */
@@ -201,8 +201,8 @@ interface PlaybackEngine {
         val decodeFps: Float,
         /** 每秒**送显**的帧数（真的进了视频层的帧，硬解软解都有值，见 [outputFps]）。 */
         val outputFps: Float,
-        /** 每秒丢掉的帧数（`framedrop` 打开时才有意义）。 */
-        val dropFps: Float,
+        /** 每秒丢掉的帧占送显帧的比例（0..1；`framedrop` 打开时才有意义）。 */
+        val dropRatio: Float,
         /** 已缓存时长（毫秒）。 */
         val cachedMs: Long,
         val cachedBytes: Long,
@@ -240,7 +240,7 @@ interface PlaybackEngine {
      *
      * ## 为什么不能只信 `VIDEO_RENDERING_START`
      *
-     * 起播超时（`MainActivity.stallWatchdog`）原本只认 `onFirstFrame`，而后者只由
+     * 起播超时（`PlaybackController.stallWatchdog`）原本只认 `onFirstFrame`，而后者只由
      * `MEDIA_INFO_VIDEO_RENDERING_START` 触发。实测：**这个事件在有些通路上根本不来** ——
      * 模拟器（纯软解 + GLES2 渲染）上画面明明已经正常在放，该事件一次都没收到，
      * 于是 25 秒时 watchdog 判定「打不开」，把好好的播放打断并报故障页（A/B 对照：
@@ -301,8 +301,20 @@ interface PlaybackEngine {
     fun seekTo(ms: Long)
     fun pause()
     fun resume()
+
+    /**
+     * 静音/取消静音。
+     *
+     * 只改音量、不暂停：直播（RTSP/HLS）暂停后很容易被服务端掐流，
+     * 开机页需要的是「听不到声音但流一直在走」。
+     */
+    fun setMuted(muted: Boolean) = Unit
+
     fun stop()
     fun release()
+
+    /** 永久收尾（Activity.onDestroy）：释放播放器并退出引擎线程，之后不能再用。 */
+    fun shutdown() = release()
 
     /**
      * 还能不能「退回软解重播」。
@@ -331,11 +343,70 @@ interface PlaybackEngine {
  */
 class IjkPlaybackEngine(private val context: Context) : PlaybackEngine {
 
+    private val main = Handler(Looper.getMainLooper())
+
+    // ---- 严格单线程 Actor ----
+    //
+    // 所有会碰播放器状态的操作都排到这一条线程上：起播、释放、看门狗、重连。
+    // 以前解码兜底单独开了一条 `firefly-decode`，结果两个线程会同时 startPlayback /
+    // release，播放器句柄和 Surface 都被抢着改；看门狗还挂在主线程上，
+    // 可能在 release 之后继续 p.stop()。现在只有一条线程，天然串行。
+    private val engineLock = Any()
+    private var engineThread: HandlerThread? = null
+    private var engineHandler: Handler? = null
+
+    /** shutdown() 之后永久为 true；不再允许懒重启引擎线程。 */
+    @Volatile
+    private var dead = false
+
+    private fun engineHandler(): Handler? {
+        if (dead) return null
+        synchronized(engineLock) {
+            if (dead) return null
+            val existing = engineHandler
+            if (existing != null && engineThread?.isAlive == true) return existing
+            val t = HandlerThread("firefly-engine")
+            t.start()
+            engineThread = t
+            return Handler(t.looper).also { engineHandler = it }
+        }
+    }
+
+    /** 已是引擎线程就直接执行，否则投递过去。 */
+    private fun onEngine(block: () -> Unit) {
+        val h = engineHandler() ?: return
+        if (Thread.currentThread() === engineThread) {
+            block()
+        } else if (!h.post(block)) {
+            Log.w(TAG, "引擎线程已退出，操作被丢弃")
+        }
+    }
+
+    // ---- 播放状态（只在引擎线程写；轻量查询可以在任意线程读）----
+
+    @Volatile
     private var player: IjkMediaPlayer? = null
+
+    /** 只在引擎线程访问，不要在主线程 close。 */
     private var dataSource: SmbMediaDataSource? = null
+
+    @Volatile
     private var listener: PlaybackEngine.Listener? = null
 
+    @Volatile
     private var surface: Surface? = null
+
+    @Volatile
+    private var muted = false
+
+    /**
+     * 每一代播放的唯一编号。release / 新起播都会 +1。
+     *
+     * 旧播放器排到 MainLooper 或引擎队列里的迟到回调，只要 gen 对不上就丢弃，
+     * 绝不能把「上一集的报错 / 首帧」作用到下一集上。
+     */
+    private val playGen = java.util.concurrent.atomic.AtomicLong(0L)
+
     private var pendingSeekMs = 0L
     private var kind: PlaybackMode.Kind = PlaybackMode.Kind.ON_DEMAND
 
@@ -352,19 +423,18 @@ class IjkPlaybackEngine(private val context: Context) : PlaybackEngine {
     private var probeOverride: Pair<Long, Long>? = null
 
     fun setProbeOverride(probesizeBytes: Long, analyzeDurationUs: Long) {
-        probeOverride = probesizeBytes to analyzeDurationUs
+        onEngine { probeOverride = probesizeBytes to analyzeDurationUs }
     }
 
     /**
      * 起播参数（缓冲、追帧、硬解）都在这里一次性落给 ijkplayer。
      *
-     * 这些值是实测定下来的（长虹 43Q3T / MT5891 / 1080p 面板，2026-09）：
+     * 这些值是实测定下来的（长虹 43Q3T / MT5520 / 1080p 面板，2026-09）：
      * 4K **H.264** 能满帧（3840×2160@50 送显中位 50.0），4K **HEVC** 顶多 ~18 帧/秒
      * （这颗芯片 HEVC 解码块约 150 Mpx/秒封顶，见 `PlaybackVerdict.HEVC_DECODE_MPX`）。
-     * 当时为了量这件事做过一整套运行时可调旋钮 + 局域网实验台（12 档预设 ×
+     * 当时为了量这件事做过一整套运行时参数实验 + 局域网实验台（12 档预设 ×
      * 格式/层级/队列/丢帧/线程优先级），结论是**这些开关对送显帧率全都没有影响**，
-     * 所以最终版把它们全部移除、只保留实测确认过的这套默认值
-     * （完整实验台保留在 git 分支 `diag-experiment-snapshot`）。
+     * 所以最终版把它们全部移除、只保留实测确认过的这套默认值。
      *
      * ## 为什么这些选项必须在这里读
      *
@@ -372,8 +442,6 @@ class IjkPlaybackEngine(private val context: Context) : PlaybackEngine {
      * （`ff_ffplay.c` 的 `ijkmp_set_option` 写进字典，prepare 时一次性 `av_opt_set_dict`），
      * 所以任何参数改动都要靠**重播**生效，不能指望运行中改一下就有效果。
      */
-
-    private val main = Handler(Looper.getMainLooper())
 
     override fun setListener(l: PlaybackEngine.Listener) {
         listener = l
@@ -386,12 +454,13 @@ class IjkPlaybackEngine(private val context: Context) : PlaybackEngine {
      * （HLS 换分片很常见），不去重的话上层会反复收到「首帧」，
      * 每次都去撤看门狗、刷界面。
      */
+    @Volatile
     private var firstFrameFired = false
 
     /** 是否已经知道视频尺寸（= 解码器已就绪，但**不代表**出过帧）。 */
     private var sizeKnown = false
 
-    private fun fireFirstFrame() {
+    private fun fireFirstFrame(gen: Long) {
         if (firstFrameFired) return
         firstFrameFired = true
         ioStarved = false
@@ -401,18 +470,32 @@ class IjkPlaybackEngine(private val context: Context) : PlaybackEngine {
         // 首帧之后的缓冲才是真的「播着播着断了」。
         bufferingSince = 0L
         // 首帧出来才开始盯「播放中卡死」：起播阶段由界面层的 25 秒看门狗负责
-        armStallWatchdog()
-        onMain { listener?.onFirstFrame() }
+        armStallWatchdog(gen)
+        onMain(gen) { listener?.onFirstFrame() }
     }
 
     override fun attach(surface: Surface) {
         this.surface = surface
-        player?.setSurface(surface)
+        onEngine { player?.setSurface(surface) }
     }
 
     override fun detachSurface() {
-        player?.setSurface(null)
-        surface = null
+        onEngine {
+            player?.setSurface(null)
+            this.surface = null
+        }
+    }
+
+    override fun setMuted(muted: Boolean) {
+        this.muted = muted
+        onEngine { applyMuted() }
+    }
+
+    /** 引擎线程上执行；onPrepared 也会再调一次，保证「准备前就静音」立即生效。 */
+    private fun applyMuted() {
+        val p = player ?: return
+        val v = if (muted) 0f else 1f
+        runCatching { p.setVolume(v, v) }
     }
 
     // ---- 起播请求 ----
@@ -433,9 +516,10 @@ class IjkPlaybackEngine(private val context: Context) : PlaybackEngine {
         }
     }
 
+    @Volatile
     private var lastRequest: LastRequest? = null
 
-    /** 本次起播是否跑在硬解上（跨线程读写，见 [fallbackToSoftware]）。 */
+    /** 本次起播是否跑在硬解上（查询/看门狗跨线程读）。 */
     @Volatile
     private var usingHardware = false
 
@@ -444,6 +528,7 @@ class IjkPlaybackEngine(private val context: Context) : PlaybackEngine {
      * 面板要区分「想硬解但没建成」和「这台设备本来就没有硬解」，判据就是它 +
      * [DecoderPath]（见 [PlaybackEngine.Diag.codecOffered]）。
      */
+    @Volatile
     private var hardwareRequested = false
 
     /**
@@ -465,7 +550,8 @@ class IjkPlaybackEngine(private val context: Context) : PlaybackEngine {
      * 只在进程内有效（重启应用重新评估）—— 解码器不会因为重启就变好或变坏，
      * 但**设备状态**会（换片源、系统更新），所以不做持久化。
      */
-    private val bannedCodecs = mutableSetOf<String>()
+    private val bannedCodecs: MutableSet<String> =
+        java.util.Collections.synchronizedSet(mutableSetOf<String>())
 
     /** 硬解静默退回软解的次数（诊断面板显示用）。 */
     @Volatile
@@ -542,11 +628,13 @@ class IjkPlaybackEngine(private val context: Context) : PlaybackEngine {
         VideoDecodePolicy.canTryHardware(hardFailures) && VideoDecodePolicy.canTryHardware(softFailures)
 
     override fun playSmb(cfg: Config.Smb, relativePath: String, startMs: Long) {
-        kind = PlaybackMode.Kind.ON_DEMAND
-        stopLiveReconnect()
-        lastRequest = LastRequest.Smb(cfg, relativePath, startMs)
-        noteContent("smb:$relativePath")
-        startPlayback(wantHardware())
+        onEngine {
+            kind = PlaybackMode.Kind.ON_DEMAND
+            stopLiveReconnect()
+            lastRequest = LastRequest.Smb(cfg, relativePath, startMs)
+            noteContent("smb:$relativePath")
+            startPlayback(wantHardware())
+        }
     }
 
     /**
@@ -561,7 +649,7 @@ class IjkPlaybackEngine(private val context: Context) : PlaybackEngine {
      * 放在这里从结构上不会漏。
      *
      * 顺带把 [liveUrlProvider] 清掉还有第二个作用：万一有一个直播重连的 Runnable
-     * 已经排在主线程队列里（切换过程中很常见），它醒来时拿不到地址就不会去抢画面。
+     * 已经排在引擎线程队列里（切换过程中很常见），它醒来时拿不到地址就不会去抢画面。
      */
     private fun stopLiveReconnect() {
         if (liveReconnect || liveUrlProvider != null) {
@@ -571,24 +659,28 @@ class IjkPlaybackEngine(private val context: Context) : PlaybackEngine {
     }
 
     override fun setMode(kind: PlaybackMode.Kind) {
-        this.kind = kind
+        onEngine { this.kind = kind }
     }
 
     override fun playSource(source: RandomAccessSource, startMs: Long) =
         playSource({ source }, startMs)
 
     override fun playSource(open: () -> RandomAccessSource, startMs: Long) {
-        stopLiveReconnect()
-        lastRequest = LastRequest.Source(open, startMs)
-        noteContent("src:$startMs")
-        startPlayback(wantHardware())
+        onEngine {
+            stopLiveReconnect()
+            lastRequest = LastRequest.Source(open, startMs)
+            noteContent("src:$startMs")
+            startPlayback(wantHardware())
+        }
     }
 
     override fun playUrl(url: String) {
-        kind = PlaybackMode.Kind.LIVE
-        lastRequest = LastRequest.Url(url)
-        noteContent("url:$url")
-        startPlayback(wantHardware())
+        onEngine {
+            kind = PlaybackMode.Kind.LIVE
+            lastRequest = LastRequest.Url(url)
+            noteContent("url:$url")
+            startPlayback(wantHardware())
+        }
     }
 
     /**
@@ -598,14 +690,16 @@ class IjkPlaybackEngine(private val context: Context) : PlaybackEngine {
      */
     private fun startPlayback(hardware: Boolean) {
         val req = lastRequest ?: return
+        playGen.incrementAndGet()
         releaseInternal()
+        val gen = playGen.get()
         usingHardware = hardware
         hardwareRequested = hardware
         // 新一次起播：上一次「判定为读取慢」的结论作废，重新给硬解和读取一次机会
         ioStarved = false
         // URL 请求要把地址交给 newPlayer：直播的超时选项跟传输协议绑在一起
         //（RTSP 的 `timeout` 是秒、还兼作保活间隔，见 newPlayer 里的说明）。
-        val p = newPlayer(hardware, (req as? LastRequest.Url)?.url)
+        val p = newPlayer(hardware, (req as? LastRequest.Url)?.url, gen)
         // Surface 必须在 prepareAsync 之前挂上：MediaCodec 解码器是在准备阶段建的，
         // 那一刻没有 Surface 的话 ijkplayer 会建一个**假的**解码器（收数据、不出画面），
         // 之后再 setSurface 只能靠重新配置解码器补救。正常路径上 Surface 早就有了
@@ -614,38 +708,38 @@ class IjkPlaybackEngine(private val context: Context) : PlaybackEngine {
 
         // ⚠️ 从这里到 `prepareAsync()` 之间会**阻塞**：打开 SMB 字节源要读 NAS，
         // 硬盘休眠时一次请求就要等满 20 秒超时（`SmbStore` 还会自己再试一次）。
-        // 这段时间用 [starting] 标出来，让界面层的「起播卡死 → 退回软解重播」先别插队 ——
-        // 那种重播走的是**另一条线程**，会和这一次同时建出两个播放器，两个都挂在同一个
-        // Surface 上，而界面层只跟其中一个；真正的瓶颈又在 NAS 读取上，重播一次也救不了。
+        // 这段时间用 [starting] 标出来，让界面层的「起播卡死 → 退回软解重播」先别插队。
+        // 现在这一切都在唯一的引擎线程上，不会再出现两个播放器同时挂在同一个 Surface 上。
         starting = true
         try {
-            when (req) {
-                is LastRequest.Url -> {
-                    pendingSeekMs = 0
-                    p.setDataSource(req.url)
-                }
+            val what = if (req is LastRequest.Source) "打不开这个文件" else "打不开这一集"
+            openOrReport(what) {
+                when (req) {
+                    is LastRequest.Url -> {
+                        pendingSeekMs = 0
+                        p.setDataSource(req.url)
+                    }
 
-                is LastRequest.Smb -> {
-                    // 非 faststart 的 mp4 由 SmbMediaDataSource 内部负责把 moov 搬到头部（DESIGN 风险 8）
-                    val src = openOrReport("打不开这一集") {
-                        SmbMediaDataSource(SmbRandomAccessSource(req.cfg, req.path))
-                    } ?: return
-                    dataSource = src
-                    // 直播的进度没有意义，绝不能拿着一个假的毫秒数去 seek（见 PlaybackMode 注释）
-                    pendingSeekMs = PlaybackMode.startPositionMs(kind, req.startMs)
-                    p.setDataSource(src)
-                }
+                    is LastRequest.Smb -> {
+                        // 非 faststart 的 mp4 由 SmbMediaDataSource 内部负责把 moov 搬到头部（DESIGN 风险 8）
+                        val src = SmbMediaDataSource(SmbRandomAccessSource(req.cfg, req.path))
+                        dataSource = src
+                        // 直播的进度没有意义，绝不能拿着一个假的毫秒数去 seek（见 PlaybackMode 注释）
+                        pendingSeekMs = PlaybackMode.startPositionMs(kind, req.startMs)
+                        p.setDataSource(src)
+                    }
 
-                is LastRequest.Source -> {
-                    val src = openOrReport("打不开这个文件") {
-                        SmbMediaDataSource(req.factory())
-                    } ?: return
-                    dataSource = src
-                    pendingSeekMs = PlaybackMode.startPositionMs(kind, req.startMs)
-                    p.setDataSource(src)
+                    is LastRequest.Source -> {
+                        val src = SmbMediaDataSource(req.factory())
+                        dataSource = src
+                        pendingSeekMs = PlaybackMode.startPositionMs(kind, req.startMs)
+                        p.setDataSource(src)
+                    }
                 }
+                // setDataSource 与 prepareAsync 都可能抛异常；必须一起兜住，
+                // 否则 firefly-engine 线程会被未捕获异常直接带走。
+                p.prepareAsync()
             }
-            p.prepareAsync()
         } finally {
             starting = false
         }
@@ -653,18 +747,17 @@ class IjkPlaybackEngine(private val context: Context) : PlaybackEngine {
 
     /**
      * 正在**打开字节源**（`startPlayback` 里唯一会长时间阻塞的一段）。
-     *
-     * 写在播放器线程、读在主线程的起播看门狗里，所以 `@Volatile`。
+     * 查询接口读它，所以 `@Volatile`。
      */
     @Volatile
     private var starting = false
 
     /**
-     * 建字节源时抛异常 → 走故障页，**不要让它冒到调用方**。
+     * 建字节源/设置数据源/准备播放时抛异常 → 走故障页，**不要让它冒到调用方**。
      *
      * `FileRandomAccessSource` / `SmbRandomAccessSource` 都是在构造函数里就把句柄打开的，
      * 所以「文件被删了」「NAS 掉线了」这类事是在这一行**同步**炸出来的。
-     * 以前这个异常会一路冒到 MainActivity 的 Handler（或主线程）上：
+     * 以前这个异常会一路冒到界面层的 Handler（或主线程）上：
      *  - 后台线程：UncaughtExceptionHandler 直接**杀进程**；
      *  - 主线程：同样崩。
      * 用户看到的不是「打不开这一集」，而是应用整个消失 —— 对一个给老人用的电视应用
@@ -677,17 +770,21 @@ class IjkPlaybackEngine(private val context: Context) : PlaybackEngine {
     } catch (t: Throwable) {
         Log.w(TAG, "$what：${t.javaClass.simpleName}: ${t.message}")
         releaseInternal()
-        onMain { listener?.onError(what, fatal = false) }
+        // releaseInternal 已经把 generation +1；这次错误报告属于「当前状态」，
+        // 用新的 gen 才能通过 onMain 的防串台检查。
+        onMain(playGen.get()) { listener?.onError(what, fatal = false) }
         null
     }
 
     override fun setLiveReconnect(on: Boolean, urlProvider: (() -> String?)?) {
-        liveReconnect = on
-        liveUrlProvider = urlProvider
-        if (on) retryCount = 0
+        onEngine {
+            liveReconnect = on
+            liveUrlProvider = urlProvider
+            if (on) retryCount = 0
+        }
     }
 
-    private fun newPlayer(hardware: Boolean, url: String?): IjkMediaPlayer {
+    private fun newPlayer(hardware: Boolean, url: String?, gen: Long): IjkMediaPlayer {
         // 每次起播都要重置：这几个标志描述的都是「当前这一次播放」。
         // 不清掉的话第二次起播会永远收不到首帧（被 firstFrameFired 挡住），
         // 解码通路的诊断结论也会停在上一集上。
@@ -697,6 +794,7 @@ class IjkPlaybackEngine(private val context: Context) : PlaybackEngine {
         decoderName = null
         watchdogGrace = 0
         cachedMediaInfo = null
+        mediaInfoAt = 0L
         // 断流判据的起算点也必须清掉：否则上一路的「已经缓冲了 30 秒」会直接算到新一路上，
         // 新画面刚出来就被自己的看门狗判死。
         bufferingSince = 0L
@@ -706,18 +804,26 @@ class IjkPlaybackEngine(private val context: Context) : PlaybackEngine {
         val p = IjkMediaPlayer()
         p.setOnPreparedListener(object : tv.danmaku.ijk.media.player.IMediaPlayer.OnPreparedListener {
             override fun onPrepared(mp: tv.danmaku.ijk.media.player.IMediaPlayer) {
+                if (mp !== player || gen != playGen.get()) return
                 retryCount = 0
                 surface?.let { mp.setSurface(it) }
+                // 静音可能在 prepare 之前就设置了；那时 player 刚创建、音频还没起来。
+                // 这里再落一次，保证音频一开始输出就是静音的。
+                runCatching {
+                    val v = if (muted) 0f else 1f
+                    mp.setVolume(v, v)
+                }
                 if (pendingSeekMs > 0) {
                     mp.seekTo(pendingSeekMs)
                     pendingSeekMs = 0
                 }
                 mp.start()
                 val duration = mp.duration
-                onMain { listener?.onPrepared(duration) }
+                onMain(gen) { listener?.onPrepared(duration) }
             }
         })
-        p.setOnCompletionListener {
+        p.setOnCompletionListener { mp ->
+            if (mp !== player || gen != playGen.get()) return@setOnCompletionListener
             // ⚠️ 判据必须带上 kind。只看 liveReconnect 会导致「先看直播、再回电视剧」以后，
             // 每一集播完都被当成直播断流：引擎先 release 播放器（画面当场变黑），
             // 再按 provider 去重连一个根本没在播的频道地址 —— 而那个地址在换库时
@@ -726,21 +832,23 @@ class IjkPlaybackEngine(private val context: Context) : PlaybackEngine {
             when (PlaybackMode.onCompletion(kind, liveReconnect)) {
                 // 直播"完成"通常是断流
                 PlaybackMode.OnCompletion.LIVE_RETRY -> scheduleLiveRetry()
-                PlaybackMode.OnCompletion.NEXT -> onMain { listener?.onCompletion() }
+                PlaybackMode.OnCompletion.NEXT -> onMain(gen) { listener?.onCompletion() }
             }
         }
-        p.setOnErrorListener { _, what, extra ->
-            handleError(what, extra)
+        p.setOnErrorListener { mp, what, extra ->
+            if (mp !== player || gen != playGen.get()) return@setOnErrorListener true
+            handleError(gen, what, extra)
             true
         }
-        p.setOnInfoListener { _, what, _ ->
+        p.setOnInfoListener { mp, what, _ ->
+            if (mp !== player || gen != playGen.get()) return@setOnInfoListener false
             when (what) {
                 tv.danmaku.ijk.media.player.IMediaPlayer.MEDIA_INFO_VIDEO_RENDERING_START ->
-                    fireFirstFrame()
+                    fireFirstFrame(gen)
 
                 tv.danmaku.ijk.media.player.IMediaPlayer.MEDIA_INFO_AUDIO_RENDERING_START -> {
                     Log.i(TAG, "音频已开始输出（AUDIO_RENDERING_START）")
-                    onMain { listener?.onAudioStarted() }
+                    onMain(gen) { listener?.onAudioStarted() }
                 }
 
                 // 下面几条只为排查留痕：真机上「没声音」「没画面」时，
@@ -780,7 +888,8 @@ class IjkPlaybackEngine(private val context: Context) : PlaybackEngine {
         // 正是用户报的「切换其他电视剧卡死」。
         //
         // 现在只记下尺寸，首帧必须由 VIDEO_RENDERING_START 触发。
-        p.setOnVideoSizeChangedListener { _, _, _, _, _ ->
+        p.setOnVideoSizeChangedListener { mp, _, _, _, _ ->
+            if (mp !== player || gen != playGen.get()) return@setOnVideoSizeChangedListener
             sizeKnown = true
         }
         // 硬解到底有没有被用上、用的是哪个解码器，只有这一行日志能回答。
@@ -789,31 +898,36 @@ class IjkPlaybackEngine(private val context: Context) : PlaybackEngine {
         // ⚠️ 这里返回一个非空的名字**不等于硬解建成了** —— ijkplayer 在后面
         // reconfigure/configure 失败时会静默改用 FFmpeg 软解（见 [decoderInUse]）。
         // 真值要等起播以后问 [decoderInUse]（[hardwareTruthCheck]）。
-        p.setOnMediaCodecSelectListener { _, mime, profile, level ->
-            val chosen = MediaCodecChoice.choose(mime, profile, level, bannedCodecs)
-            decoderName = chosen
-            decoderPath = if (chosen.isNullOrBlank()) DecoderPath.NO_CODEC else DecoderPath.MEDIACODEC
-            Log.i(
-                TAG,
-                "硬解选码器 mime=$mime profile=$profile level=$level -> " +
-                    (chosen ?: "没有可用的硬解解码器，改用软解"),
-            )
-            if (chosen.isNullOrBlank()) {
-                // 这台设备没有可用硬解（或这个编码/档次不交给 MediaCodec），实际跑的是软解：
-                // 既不该算「硬解失败」，更不该给它挂「硬解卡住」的超时 ——
-                // 软解本来就慢（模拟器上 4K 首帧要二三十秒），拿硬解的超时去催它
-                // 只会把一次正常播放变成「重播 + 故障页」。
-                usingHardware = false
-                cancelHardwareWatchdog()
-            } else {
-                // 真的开始建硬解解码器了，这时才值得给它一个首帧超时
-                armHardwareWatchdog()
-                armHardwareTruthCheck()
+        p.setOnMediaCodecSelectListener { mp, mime, profile, level ->
+            // 禁用名单可能被 engine 线程之外读到（diag）；选码器这边先快照一份，
+            // 避免迭代/查询期间被 add 打乱。
+            val banned = synchronized(bannedCodecs) { bannedCodecs.toSet() }
+            val chosen = MediaCodecChoice.choose(mime, profile, level, banned)
+            if (mp === player && gen == playGen.get()) {
+                decoderName = chosen
+                decoderPath = if (chosen.isNullOrBlank()) DecoderPath.NO_CODEC else DecoderPath.MEDIACODEC
+                Log.i(
+                    TAG,
+                    "硬解选码器 mime=$mime profile=$profile level=$level -> " +
+                        (chosen ?: "没有可用的硬解解码器，改用软解"),
+                )
+                if (chosen.isNullOrBlank()) {
+                    // 这台设备没有可用硬解（或这个编码/档次不交给 MediaCodec），实际跑的是软解：
+                    // 既不该算「硬解失败」，更不该给它挂「硬解卡住」的超时 ——
+                    // 软解本来就慢（模拟器上 4K 首帧要二三十秒），拿硬解的超时去催它
+                    // 只会把一次正常播放变成「重播 + 故障页」。
+                    usingHardware = false
+                    cancelHardwareWatchdog()
+                } else {
+                    // 真的开始建硬解解码器了，这时才值得给它一个首帧超时
+                    armHardwareWatchdog(gen)
+                    armHardwareTruthCheck(gen)
+                }
             }
             chosen
         }
 
-        // 老人用：宁可轻微丢帧也不要黑屏卡住（默认值；下面那批远程旋钮可以覆盖它）
+        // 老人用：宁可轻微丢帧也不要黑屏卡住
         p.setOption(IjkMediaPlayer.OPT_CATEGORY_PLAYER, "framedrop", 1L)
         // 直播/点播各自一套参数；直播还要按传输协议再分一档（RTSP/组播不是 HLS）
         val t = PlaybackMode.tuning(kind, transport)
@@ -832,8 +946,8 @@ class IjkPlaybackEngine(private val context: Context) : PlaybackEngine {
         for (o in VideoDecodePolicy.NETWORK_OPTIONS) {
             p.setOption(categoryOf(o.category), o.name, o.value)
         }
-        // 内嵌中文字幕轨优先，无中文则整个不显示（DESIGN §5）
-        p.setOption(IjkMediaPlayer.OPT_CATEGORY_PLAYER, "subtitle", 1L)
+        // 字幕一律关闭：本应用不提供字幕选择，片源自带的字幕轨会意外遮挡画面。
+        p.setOption(IjkMediaPlayer.OPT_CATEGORY_PLAYER, "subtitle", 0L)
 
         // ---- 让「流断了」变成一次明确的报错，而不是静默僵死 ----
         //
@@ -932,7 +1046,6 @@ class IjkPlaybackEngine(private val context: Context) : PlaybackEngine {
     }
 
     /** 首帧看门狗宽限了几次（见 [hardwareWatchdog] / [DecodeStartup]）。 */
-    @Volatile
     private var watchdogGrace = 0
 
     /** 上一次宽限时的「数据流动」采样值。 */
@@ -946,7 +1059,12 @@ class IjkPlaybackEngine(private val context: Context) : PlaybackEngine {
     @Volatile
     private var hardwareWatchdogArmed = false
 
+    /** 当前挂着的硬解看门狗属于哪一代播放；引擎线程访问。 */
+    private var hardwareWatchdogGen = 0L
+
     private val hardwareWatchdog = Runnable {
+        val gen = hardwareWatchdogGen
+        if (gen != playGen.get()) return@Runnable
         if (firstFrameFired || !usingHardware) return@Runnable
         // 解码器还没拿到数据、或者数据还在继续流入，都先别怪它：
         // SMB 打开 + 探流（probesize 16MB）+ NAS 硬盘唤醒可能占掉几十秒。
@@ -963,7 +1081,7 @@ class IjkPlaybackEngine(private val context: Context) : PlaybackEngine {
                 "硬解首帧超时先宽限（第 $watchdogGrace 次）：" +
                     "有数据=$hasData 数据在涨=$progressChanged（NAS 慢，不是解码器的错）",
             )
-            scheduleHardwareWatchdog()
+            scheduleHardwareWatchdog(gen)
             return@Runnable
         }
         val cachedMs = runCatching { player?.videoCachedDuration ?: 0L }.getOrDefault(0L)
@@ -980,10 +1098,10 @@ class IjkPlaybackEngine(private val context: Context) : PlaybackEngine {
             )
             ioStarved = true
             cancelHardwareWatchdog()
-            onMain { listener?.onError("NAS 读取偏慢，正在重试", fatal = false) }
+            onMain(gen) { listener?.onError("NAS 读取偏慢，正在重试", fatal = false) }
             return@Runnable
         }
-        fallbackToSoftware("硬解 ${VideoDecodePolicy.FIRST_FRAME_TIMEOUT_MS / 1000} 秒没出首帧")
+        fallbackToSoftwareNow("硬解 ${VideoDecodePolicy.FIRST_FRAME_TIMEOUT_MS / 1000} 秒没出首帧")
     }
 
     /**
@@ -996,7 +1114,11 @@ class IjkPlaybackEngine(private val context: Context) : PlaybackEngine {
      * 查到之后：把那个解码器拉黑（下次自动换一个候选），
      * 但**不重播**（已经跑在软解上了，重播没有意义）。
      */
+    private var hardwareTruthCheckGen = 0L
+
     private val hardwareTruthCheck = Runnable {
+        val gen = hardwareTruthCheckGen
+        if (gen != playGen.get()) return@Runnable
         if (!usingHardware) return@Runnable
         when (decoderInUse()) {
             PlaybackEngine.Decoder.HARDWARE -> Log.i(
@@ -1008,7 +1130,9 @@ class IjkPlaybackEngine(private val context: Context) : PlaybackEngine {
                 usingHardware = false
                 silentFallbacks++
                 val name = decoderName
-                if (!name.isNullOrBlank()) bannedCodecs.add(name)
+                if (!name.isNullOrBlank()) {
+                    synchronized(bannedCodecs) { bannedCodecs.add(name) }
+                }
                 Log.w(
                     TAG,
                     "硬解没建成：选中的 ${name ?: "?"} 实际没接上，ijkplayer 已经静默改用软解" +
@@ -1021,68 +1145,42 @@ class IjkPlaybackEngine(private val context: Context) : PlaybackEngine {
     }
 
     /**
-     * 兜底重播的专用工作线程。
-     *
-     * 为什么必须离开主线程：重播要**重新打开字节源**（SMB 打开是阻塞的网络操作）。
-     * 而触发兜底的两条路都在主线程上 —— 硬解看门狗是主线程的 Handler，
-     * 界面层的 `retryInSoftware()` 也在主线程。在主线程上做 SMB I/O 会直接抛
-     * `NetworkOnMainThreadException`，就算不抛也会把整屏卡住。
-     *
-     * 线程按需创建、不主动 quit：`release()` 之后引擎还会被复用
-     * （例如界面层「自动重连」就是先 release 再重播），quit 掉会让后续
-     * `post` 静默失败。一个引擎实例最多留一个空转的 looper 线程。
-     */
-    private var workerThread: HandlerThread? = null
-    private var worker: Handler? = null
-
-    private fun onWorker(block: () -> Unit) {
-        val h = synchronized(this) {
-            val alive = workerThread?.isAlive == true
-            if (!alive) {
-                val t = HandlerThread("firefly-decode")
-                t.start()
-                workerThread = t
-                worker = Handler(t.looper)
-            }
-            worker
-        }
-        if (h?.post(block) != true) Log.w(TAG, "兜底重播没能排上工作线程")
-    }
-
-    /**
      * 重新开始一整轮硬解首帧计时（新起播 / 恢复播放时用）。
      *
      * ⚠️ 旧的 `armHardwareWatchdog()` 在**每次宽限后也调用它**，而它会把
      * `watchdogGrace` 清零 —— 于是「宽限 2 次」变成了无限宽限：只要解码器一直
      * 拿不到数据，看门狗永远不后退。宽限路径必须走 [scheduleHardwareWatchdog]。
      */
-    private fun armHardwareWatchdog() {
+    private fun armHardwareWatchdog(gen: Long) {
         cancelHardwareWatchdog()
         watchdogGrace = 0
         watchdogProgress = decoderProgress()
+        hardwareWatchdogGen = gen
         hardwareWatchdogArmed = true
-        main.postDelayed(hardwareWatchdog, VideoDecodePolicy.FIRST_FRAME_TIMEOUT_MS)
+        engineHandler?.postDelayed(hardwareWatchdog, VideoDecodePolicy.FIRST_FRAME_TIMEOUT_MS)
     }
 
     /** 只重新挂计时，不清宽限计数、不重置采样值（宽限路径专用）。 */
-    private fun scheduleHardwareWatchdog() {
-        main.removeCallbacks(hardwareWatchdog)
+    private fun scheduleHardwareWatchdog(gen: Long) {
+        engineHandler?.removeCallbacks(hardwareWatchdog)
+        hardwareWatchdogGen = gen
         hardwareWatchdogArmed = true
-        main.postDelayed(hardwareWatchdog, VideoDecodePolicy.FIRST_FRAME_TIMEOUT_MS)
+        engineHandler?.postDelayed(hardwareWatchdog, VideoDecodePolicy.FIRST_FRAME_TIMEOUT_MS)
     }
 
     private fun cancelHardwareWatchdog() {
         hardwareWatchdogArmed = false
-        main.removeCallbacks(hardwareWatchdog)
+        engineHandler?.removeCallbacks(hardwareWatchdog)
     }
 
-    private fun armHardwareTruthCheck() {
+    private fun armHardwareTruthCheck(gen: Long) {
         cancelHardwareTruthCheck()
-        main.postDelayed(hardwareTruthCheck, TRUTH_CHECK_DELAY_MS)
+        hardwareTruthCheckGen = gen
+        engineHandler?.postDelayed(hardwareTruthCheck, TRUTH_CHECK_DELAY_MS)
     }
 
     private fun cancelHardwareTruthCheck() {
-        main.removeCallbacks(hardwareTruthCheck)
+        engineHandler?.removeCallbacks(hardwareTruthCheck)
     }
 
     /**
@@ -1094,6 +1192,14 @@ class IjkPlaybackEngine(private val context: Context) : PlaybackEngine {
      * @return true = 已经重新起播
      */
     private fun fallbackToSoftware(reason: String, hard: Boolean = false): Boolean {
+        if (Thread.currentThread() !== engineThread) {
+            onEngine { fallbackToSoftwareNow(reason, hard) }
+            return lastRequest != null
+        }
+        return fallbackToSoftwareNow(reason, hard)
+    }
+
+    private fun fallbackToSoftwareNow(reason: String, hard: Boolean = false): Boolean {
         if (!usingHardware) return false
         usingHardware = false
         ioStarved = false
@@ -1106,7 +1212,9 @@ class IjkPlaybackEngine(private val context: Context) : PlaybackEngine {
         // 解码器本身可能完全正常。旧逻辑连超时也拉黑，于是第一次误判就把硬解
         // 永久换到次优候选/软解 —— 4K H.265 立刻变成幻灯片。
         val banned = decoderName
-        if (hard && !banned.isNullOrBlank()) bannedCodecs.add(banned)
+        if (hard && !banned.isNullOrBlank()) {
+            synchronized(bannedCodecs) { bannedCodecs.add(banned) }
+        }
         val remaining = VideoDecodePolicy.MAX_FAILURES - hardFailures
         Log.w(
             TAG,
@@ -1116,9 +1224,11 @@ class IjkPlaybackEngine(private val context: Context) : PlaybackEngine {
                 if (remaining > 0) "改用软解重播" else "本次运行不再尝试硬解，改用软解重播",
         )
         if (lastRequest == null) return false
-        // 先告诉界面层（它要把起播看门狗重新起算），再去重新打开字节源
+        // 先告诉界面层（它要把起播看门狗重新起算），再去重新打开字节源。
+        // 这条回调不带 generation 检查：它属于「引擎即将换一次播放」这个事件本身，
+        // 不是旧播放器的迟到消息。
         onMain { listener?.onDecoderFallback(reason) }
-        onWorker { startPlayback(hardware = false) }
+        startPlayback(hardware = false)
         return true
     }
 
@@ -1131,82 +1241,95 @@ class IjkPlaybackEngine(private val context: Context) : PlaybackEngine {
         usingHardware && !firstFrameFired && hardwareWatchdogArmed
 
     override fun retryInSoftware(): Boolean {
+        if (dead) return false
         // 正在打开字节源（NAS 慢时可能几十秒）就先别插队：这时候再起一个播放器，
         // 两个会同时挂在同一个 Surface 上，界面层却只跟其中一个 —— 表现就是黑屏。
         // 而且瓶颈在 NAS 读取，退回软解也救不了；让这一次走完，失败它会自己报错，
-        // 界面层的起播宽限会接着重试（见 MainActivity 的 [StartupGrace]）。
+        // 界面层的起播宽限会接着重试（见 [StartupGrace]）。
         if (starting) {
             Log.w(TAG, "起播还在打开字节源（NAS 慢），先不让软解重播插队")
             return false
         }
-        return fallbackToSoftware("界面层判定起播卡死", hard = true)
+        if (!canFallbackToSoftware()) return false
+        onEngine { fallbackToSoftwareNow("界面层判定起播卡死", hard = true) }
+        return true
     }
 
     /**
      * 所有对外回调都必须回到主线程。
      *
-     * ijkplayer 的 onPrepared / onError / onCompletion / onInfo **不在它自己的线程上**：
-     * `IjkMediaPlayer.initPlayer` 是 `Looper.myLooper()` 优先、`Looper.getMainLooper()` 兜底
-     * （核对过 `app/libs/ijkplayer-full-0.8.8.aar` 里 `IjkMediaPlayer.class` 的字节码），
-     * 也就是说回调排在**构造播放器的那个线程**的 MessageQueue 上。
-     * （这里原来写着"在它自己的 IjkMediaPlayer\$EventHandler 线程上"，是错的 ——
-     *   那个 Handler 没有自己的线程。当时按错的前提去设计，就直接导致了
-     *   「画面在放、加载条不消失」：播放器和 NAS 扫描共用了同一条 HandlerThread。
-     *   现在播放器在 MainActivity 的 `firefly-player` 上构造。）
-     *
-     * 不管它在哪个线程触发，直接透传给界面层都会在非 UI 线程上碰 View ——
+     * 播放器现在在 `firefly-engine` 上创建，ijkplayer 的回调也排在
+     * 那条线程的 MessageQueue 上；直接透传给界面层会在非 UI 线程上碰 View ——
      * 抛 `CalledFromWrongThreadException` 当场崩，而且 Activity 重建后立刻再报同样的错，
      * 表现就是「闪退之后再也打不开」。所以这里统一回主线程。
      */
     private fun onMain(block: () -> Unit) {
-        if (Looper.myLooper() === Looper.getMainLooper()) block() else main.post(block)
+        if (dead) return
+        if (Looper.myLooper() === Looper.getMainLooper()) {
+            block()
+        } else {
+            main.post {
+                if (!dead) block()
+            }
+        }
     }
 
-    private fun handleError(what: Int, extra: Int) {
-        // 解码器报错（不是 I/O）而且正在用硬解 → 先软解重播，别打扰用户。
-        // 判据里的 I/O 例外很重要：SMB 断线也会走到这里，
-        // 那种情况下重播一次只是白等，应该直接交给故障页去重连。
-        if (usingHardware && extra != tv.danmaku.ijk.media.player.IMediaPlayer.MEDIA_ERROR_IO) {
-            if (fallbackToSoftware("解码器报错 what=$what extra=$extra", hard = true)) return
+    /**
+     * 带 generation 的回调：旧播放器排在 MainLooper 里的迟到消息，
+     * 只要期间已经 release / 换内容，就绝不能再作用到新播放上。
+     */
+    private fun onMain(gen: Long, block: () -> Unit) {
+        onMain {
+            if (gen == playGen.get()) block()
         }
-        // 「正在播直播」是走这条兜底的前提。
-        //
-        // 只看 liveReconnect 是不够的：界面层换到直播时会把它置 true，
-        // 但**从来没有置回 false**（见 MainActivity.playChannel）。少了 kind 这一半，
-        // 用户「先看直播、再回电视剧」以后，某一集 SMB 读取失败也会被当成直播断流 ——
-        // 于是去重连一个根本没在播的频道地址，该出的故障页永远不出来。
+    }
+
+    private fun handleError(gen: Long, what: Int, extra: Int) {
         val liveUrl = if (kind == PlaybackMode.Kind.LIVE) liveUrlProvider?.invoke() else null
-        if (liveReconnect && liveUrl != null) {
-            // 直播断流由引擎自己一直重连，但**必须让界面层知道**：
-            // 以前这里直接 return，界面上什么都不显示，用户看到的就是
-            // 「换台以后画面冻住、按键有反应、永远不好」（见 Listener.onLiveRetry）
-            onMain { listener?.onLiveRetry(retryCount + 1, liveUrl) }
-            scheduleLiveRetry()
-            return
+        val action = PlaybackErrorPolicy.decide(
+            kind = kind,
+            liveReconnect = liveReconnect,
+            hasLiveUrl = liveUrl != null,
+            usingHardware = usingHardware,
+            // 只有真的问过 MediaCodec 并选中了候选，才算「硬解失败」。
+            // SMB 打不开、容器解不出来时这里是 NOT_ASKED。
+            codecSelected = decoderPath == DecoderPath.MEDIACODEC,
+            what = what,
+            extra = extra,
+        )
+        when (action) {
+            PlaybackErrorPolicy.Action.LiveRetry -> {
+                // 直播断流由引擎自己一直重连，但**必须让界面层知道**：
+                // 以前这里直接 return，界面上什么都不显示，用户看到的就是
+                // 「换台以后画面冻住、按键有反应、永远不好」（见 Listener.onLiveRetry）
+                // 这条回调不带 generation：scheduleLiveRetry() 会立刻 releaseInternal
+                // 把 generation +1，带 gen 的话这条消息会在 MainLooper 里被当成旧消息丢掉。
+                // 它描述的是「引擎即将重连」这个状态变化，不属于某个旧播放器。
+                // 先把序号取出来：scheduleLiveRetry 会把它 +1，主线程晚一点读就错了。
+                val attempt = retryCount + 1
+                onMain { listener?.onLiveRetry(attempt, liveUrl) }
+                scheduleLiveRetry()
+            }
+
+            PlaybackErrorPolicy.Action.FallbackToSoftware ->
+                fallbackToSoftwareNow("解码器报错 what=$what extra=$extra", hard = true)
+
+            is PlaybackErrorPolicy.Action.ReportError ->
+                onMain(gen) { listener?.onError(action.message, action.fatal) }
         }
-        // ⚠️ 网络/读取类错误**不是「这个视频没救了」**。
-        //
-        // 旧实现把 `MEDIA_ERROR_IO` 算进 fatal，界面层拿到 fatal=true 后会在 3 秒后
-        // 直接跳下一集 —— 一次 NAS 抖动就跳过一集，老人家看到的就是「少了一集」。
-        // 而且提示写「这个视频无法播放」，跟用户报的「首次打开偶尔说无法播放、
-        // 等一会又正常」正好对上。现在把 IO / 超时单独区分：给一句「正在重试」，
-        // 并且 fatal=false，交给界面层的起播宽限和 10 秒重试。
-        val io = what == tv.danmaku.ijk.media.player.IMediaPlayer.MEDIA_ERROR_IO ||
-            extra == tv.danmaku.ijk.media.player.IMediaPlayer.MEDIA_ERROR_IO ||
-            extra == tv.danmaku.ijk.media.player.IMediaPlayer.MEDIA_ERROR_TIMED_OUT
-        val fatal = what == tv.danmaku.ijk.media.player.IMediaPlayer.MEDIA_ERROR_UNSUPPORTED ||
-            what == tv.danmaku.ijk.media.player.IMediaPlayer.MEDIA_ERROR_MALFORMED
-        val message = if (io) "NAS 读取中断，正在重试" else "这个视频无法播放"
-        onMain { listener?.onError(message, fatal) }
     }
 
     /** 断流自动重连：2 秒起退避，最多退到 10 秒，永不放弃（DESIGN §8）。 */
     private fun scheduleLiveRetry() {
+        onEngine { scheduleLiveRetryNow() }
+    }
+
+    private fun scheduleLiveRetryNow() {
         if (!liveReconnect) return
         releaseInternal()
         retryCount++
         val delay = minOf(2000L * retryCount, 10_000L)
-        main.postDelayed(retryRunnable, delay)
+        engineHandler?.postDelayed(retryRunnable, delay)
     }
 
     // ---- 播放中存活看门狗（「播一段就卡住」的正解）----
@@ -1234,16 +1357,18 @@ class IjkPlaybackEngine(private val context: Context) : PlaybackEngine {
 
     /**
      * 播放器自报「正在缓冲」的起算时刻（[SystemClock.elapsedRealtime]，0 = 没在缓冲）。
-     *
-     * 写在播放器回调线程（`firefly-player`）、读在主线程的看门狗里，所以加 `@Volatile`。
      */
     @Volatile
     private var bufferingSince = 0L
+
+    private var stallWatchdogGen = 0L
 
     // 注意：这里**不能**在 lambda 里直接重挂 `stallWatchdog` 自己 ——
     // 属性初始化期间引用自身，Kotlin 会报「Variable 'stallWatchdog' must be initialized」。
     // 和 [hardwareWatchdog] 一样，把重挂放进一个私有方法里。
     private val stallWatchdog = Runnable {
+        val gen = stallWatchdogGen
+        if (gen != playGen.get()) return@Runnable
         // 只管直播；点播有界面层的卡死判据，别在这里抢
         if (kind != PlaybackMode.Kind.LIVE || !liveReconnect) return@Runnable
         val p = player ?: return@Runnable
@@ -1257,7 +1382,7 @@ class IjkPlaybackEngine(private val context: Context) : PlaybackEngine {
             )
         ) {
             stallStrikes = 0
-            armStallWatchdog()
+            armStallWatchdog(gen)
             return@Runnable
         }
 
@@ -1271,21 +1396,25 @@ class IjkPlaybackEngine(private val context: Context) : PlaybackEngine {
         if (stallStrikes >= LiveStall.MAX_STRIKES) {
             Log.w(TAG, "直播画面已经不动了，走重连（第 ${retryCount + 1} 次）")
             stallStrikes = 0
-            onMain { listener?.onLiveRetry(retryCount + 1, liveUrlProvider?.invoke()) }
+            // 同 handleError：重连会 releaseInternal 并 +1 generation，
+            // 这条通知必须在换代之前发出且不能被防串台检查吃掉。
+            val attempt = retryCount + 1
+            onMain { listener?.onLiveRetry(attempt, liveUrlProvider?.invoke()) }
             scheduleLiveRetry()
             return@Runnable
         }
-        armStallWatchdog()
+        armStallWatchdog(gen)
     }
 
-    private fun armStallWatchdog() {
-        main.removeCallbacks(stallWatchdog)
+    private fun armStallWatchdog(gen: Long) {
+        engineHandler?.removeCallbacks(stallWatchdog)
+        stallWatchdogGen = gen
         // 刚出首帧先别急着量：这一刻缓存本来就在剧烈变化，等一个周期再开始比
-        main.postDelayed(stallWatchdog, LiveStall.RECHECK_MS)
+        engineHandler?.postDelayed(stallWatchdog, LiveStall.RECHECK_MS)
     }
 
     private fun cancelStallWatchdog() {
-        main.removeCallbacks(stallWatchdog)
+        engineHandler?.removeCallbacks(stallWatchdog)
         stallStrikes = 0
     }
 
@@ -1294,11 +1423,11 @@ class IjkPlaybackEngine(private val context: Context) : PlaybackEngine {
         playUrl(url)
     }
 
-    override fun isPlaying(): Boolean = player?.isPlaying == true
+    override fun isPlaying(): Boolean = runCatching { player?.isPlaying == true }.getOrDefault(false)
 
-    override fun positionMs(): Long = player?.currentPosition ?: 0L
+    override fun positionMs(): Long = runCatching { player?.currentPosition ?: 0L }.getOrDefault(0L)
 
-    override fun durationMs(): Long = player?.duration ?: 0L
+    override fun durationMs(): Long = runCatching { player?.duration ?: 0L }.getOrDefault(0L)
 
     override fun outputFps(): Float = runCatching {
         player?.videoOutputFramesPerSecond ?: 0f
@@ -1334,7 +1463,10 @@ class IjkPlaybackEngine(private val context: Context) : PlaybackEngine {
      * 害得结论只能走「不知道片源帧率」的兜底分支。所以：
      * 拿到 0 就过 [MEDIA_INFO_RETRY_MS] 再问一次，直到问出真值。
      */
+    @Volatile
     private var cachedMediaInfo: tv.danmaku.ijk.media.player.MediaInfo? = null
+
+    @Volatile
     private var mediaInfoAt = 0L
 
     /**
@@ -1357,7 +1489,7 @@ class IjkPlaybackEngine(private val context: Context) : PlaybackEngine {
 
     override fun diag(): PlaybackEngine.Diag {
         val p = player
-        val now = System.currentTimeMillis()
+        val now = SystemClock.elapsedRealtime()
         val stale = cachedMediaInfo == null ||
             (sourceFps(cachedMediaInfo) <= 0f && now - mediaInfoAt > MEDIA_INFO_RETRY_MS)
         val info = if (stale) {
@@ -1382,7 +1514,7 @@ class IjkPlaybackEngine(private val context: Context) : PlaybackEngine {
             sourceFps = sourceFps(info),
             decodeFps = finite(runCatching { p?.videoDecodeFramesPerSecond ?: 0f }.getOrDefault(0f)),
             outputFps = finite(outputFps()),
-            dropFps = finite(runCatching { p?.dropFrameRate ?: 0f }.getOrDefault(0f)),
+            dropRatio = finite(runCatching { p?.dropFrameRate ?: 0f }.getOrDefault(0f)),
             cachedMs = runCatching { p?.videoCachedDuration ?: 0L }.getOrDefault(0L),
             cachedBytes = runCatching { p?.videoCachedBytes ?: 0L }.getOrDefault(0L),
             trafficBytes = runCatching { p?.trafficStatisticByteCount ?: 0L }.getOrDefault(0L),
@@ -1390,7 +1522,7 @@ class IjkPlaybackEngine(private val context: Context) : PlaybackEngine {
             requestedHardware = hardwareRequested,
             codecOffered = decoderPath == DecoderPath.MEDIACODEC,
             silentFallbacks = silentFallbacks,
-            bannedCodecs = bannedCodecs.toList(),
+            bannedCodecs = synchronized(bannedCodecs) { bannedCodecs.toList() },
         )
     }
 
@@ -1414,48 +1546,74 @@ class IjkPlaybackEngine(private val context: Context) : PlaybackEngine {
     }
 
     override fun seekTo(ms: Long) {
-        // 直播没有可信的时间轴，seek 进去就是长时间音画不同步（见 PlaybackMode）
-        if (kind == PlaybackMode.Kind.LIVE) return
-        runCatching { player?.seekTo(ms) }
+        onEngine {
+            // 直播没有可信的时间轴，seek 进去就是长时间音画不同步（见 PlaybackMode）
+            if (kind == PlaybackMode.Kind.LIVE) return@onEngine
+            runCatching { player?.seekTo(ms) }
+        }
     }
 
     override fun pause() {
-        // 暂停期间不该算「硬解卡住」：音频焦点被别的应用抢走也会走到这里
-        cancelHardwareWatchdog()
-        // 暂停时计数器本来就不动，不撤掉存活看门狗会把「用户按了暂停」误判成断流
-        cancelStallWatchdog()
-        runCatching { player?.pause() }
+        onEngine {
+            // 暂停期间不该算「硬解卡住」：音频焦点被别的应用抢走也会走到这里
+            cancelHardwareWatchdog()
+            // 暂停时计数器本来就不动，不撤掉存活看门狗会把「用户按了暂停」误判成断流
+            cancelStallWatchdog()
+            runCatching { player?.pause() }
+        }
     }
 
     override fun resume() {
-        // 还没出首帧、而且确实在跑硬解，就接着等（重新起算一个完整超时，宁可多等也不要误判）
-        if (!firstFrameFired && usingHardware) armHardwareWatchdog()
-        if (firstFrameFired) armStallWatchdog()
-        runCatching { player?.start() }
+        onEngine {
+            // 还没出首帧、而且确实在跑硬解，就接着等（重新起算一个完整超时，宁可多等也不要误判）
+            if (!firstFrameFired && usingHardware) {
+                armHardwareWatchdog(playGen.get())
+            }
+            if (firstFrameFired) armStallWatchdog(playGen.get())
+            runCatching { player?.start() }
+        }
     }
 
     override fun stop() {
-        runCatching { player?.stop() }
+        onEngine { runCatching { player?.stop() } }
     }
 
     override fun release() {
-        main.removeCallbacks(retryRunnable)
-        releaseInternal()
+        onEngine { releaseInternal() }
+    }
+
+    override fun shutdown() {
+        dead = true
+        listener = null
+        val h: Handler?
+        val t: HandlerThread?
+        synchronized(engineLock) {
+            h = engineHandler
+            t = engineThread
+        }
+        // quitSafely 会先把已经到期的任务（releaseInternal）跑完再退出；
+        // 看门狗都是延时任务，releaseInternal 里会主动 removeCallbacks。
+        h?.post { releaseInternal() }
+        t?.quitSafely()
     }
 
     private fun releaseInternal() {
+        playGen.incrementAndGet()
         // 起播被打断（换内容 / 重播 / 退出）时这个标记必须一起清掉，
         // 否则它会一直挂着，界面层的软解重播永远插不进来
         starting = false
+        engineHandler?.removeCallbacks(retryRunnable)
         cancelHardwareWatchdog()
         cancelHardwareTruthCheck()
         cancelStallWatchdog()
-        val p = player ?: return
+        val p = player
         player = null
-        runCatching {
-            p.setSurface(null)
-            p.stop()
-            p.release()
+        if (p != null) {
+            runCatching {
+                p.setSurface(null)
+                p.stop()
+                p.release()
+            }
         }
         dataSource?.close()
         dataSource = null

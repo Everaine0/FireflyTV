@@ -39,8 +39,7 @@ import java.net.URLEncoder
  * ## 可读性
  *
  * 返回的数据按老人的读法组织，不是把 JSON 原样丢出来：
- * 浮层第一行「晴 17°」、第二行「今夜 阴转晴 11~27°」、第三行「明天 多云 9~28°」；
- * 语音念的是「今天晴，气温十七度，明天多云，九到二十八度」（见 MainActivity.speakOverlay）。
+ * 浮层第一行「晴 17°」、第二行「今夜 阴转晴 11~27°」、第三行「明天 多云 9~28°」。
  */
 object WeatherClient {
 
@@ -52,7 +51,7 @@ object WeatherClient {
     /** 失败了也要等这么久再试，别把配额烧在重试上。 */
     const val POLICY_RETRY_MS = 5 * 60 * 1000L
 
-    /** 浮层 + 语音要的全部信息。 */
+    /** 浮层要的全部信息。 */
     class Now(
         /** 接口认出来的地名，例如「北京」 */
         val place: String,

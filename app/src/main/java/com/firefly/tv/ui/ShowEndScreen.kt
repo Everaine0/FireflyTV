@@ -22,6 +22,7 @@ import android.view.ViewGroup
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
+import com.firefly.tv.media.Scanner
 import kotlin.math.min
 
 /**
@@ -70,8 +71,10 @@ class ShowEndScreen(context: Context) : FrameLayout(context) {
     fun show(name: String, episodeCount: Int, secondsLeft: Int, remaining: Float) {
         // 电视可能中途切过显示模式：每次显示都按当时的 metrics 重排（见 [Ui]）
         if (ui.refresh()) build()
-        showNameView.text = if (name.isBlank()) "" else "《$name》"
-        showNameView.visibility = if (name.isBlank()) GONE else VISIBLE
+        val display = Scanner.displayName(name)
+        showNameView.text = if (display.isBlank()) "" else "《$display》"
+        showNameView.visibility = if (display.isBlank()) GONE else VISIBLE
+        title.text = if (episodeCount <= 1) TITLE_SINGLE else TITLE
         total.text = "共 $episodeCount 集"
         total.visibility = if (episodeCount > 1) VISIBLE else GONE
 
@@ -89,7 +92,7 @@ class ShowEndScreen(context: Context) : FrameLayout(context) {
     /**
      * 更新倒计时与进度条。
      *
-     * 由 MainActivity 的 endTick 每 100ms 调一次；秒数没变时只重绘进度条，
+     * 由 PlaybackController 的 endTick 每 100ms 调一次；秒数没变时只重绘进度条，
      * 不重建 Spannable，也不触发数字脉冲。
      */
     fun render(secondsLeft: Int, remaining: Float) {
@@ -232,6 +235,7 @@ class ShowEndScreen(context: Context) : FrameLayout(context) {
     companion object {
         /** 用户要的那句话，原样保留。 */
         const val TITLE = "本剧已经播完"
+        const val TITLE_SINGLE = "本片已经播完"
         const val HINT = "按 OK 键立即重播"
     }
 }
@@ -246,26 +250,41 @@ private class CountdownBar(context: Context) : View(context) {
         }
 
     private val track = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0x24FFFFFF }
-    private val fill = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = ACCENT }
+
+    private val trackRect = RectF()
+    private val fillRect = RectF()
+    private var fillShader: LinearGradient? = null
+
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        fillShader = if (w > 0) {
+            LinearGradient(
+                0f, 0f, w.toFloat(), 0f,
+                intArrayOf(0xFFFFE082.toInt(), ACCENT),
+                null,
+                Shader.TileMode.CLAMP,
+            )
+        } else {
+            null
+        }
+    }
 
     override fun onDraw(canvas: Canvas) {
         val w = width.toFloat()
         val h = height.toFloat()
         if (w <= 0f || h <= 0f) return
         val r = h / 2f
-        canvas.drawRoundRect(RectF(0f, 0f, w, h), r, r, track)
+        trackRect.set(0f, 0f, w, h)
+        canvas.drawRoundRect(trackRect, r, r, track)
 
         val fw = w * remaining
         if (fw <= 0f) return
-        fill.shader = LinearGradient(
-            0f, 0f, w, 0f,
-            intArrayOf(0xFFFFE082.toInt(), ACCENT),
-            null,
-            Shader.TileMode.CLAMP,
-        )
+        fill.shader = fillShader
         // 宽度小于高度时圆角要跟着收，否则末端会出现方角
         val rr = min(r, fw / 2f)
-        canvas.drawRoundRect(RectF(0f, 0f, fw, h), rr, rr, fill)
+        fillRect.set(0f, 0f, fw, h)
+        canvas.drawRoundRect(fillRect, rr, rr, fill)
     }
 }
 
@@ -273,19 +292,30 @@ private class CountdownBar(context: Context) : View(context) {
 private class GlowView(context: Context) : View(context) {
 
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private var glowShader: RadialGradient? = null
+    private var glowRadius = 0f
+
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        glowRadius = min(w, h) * GLOW_RADIUS
+        glowShader = if (w > 0 && h > 0 && glowRadius > 0f) {
+            RadialGradient(
+                w / 2f, h / 2f, glowRadius,
+                intArrayOf(GLOW_CENTER, GLOW_MIDDLE, 0x00FFD54F),
+                floatArrayOf(0f, 0.55f, 1f),
+                Shader.TileMode.CLAMP,
+            )
+        } else {
+            null
+        }
+    }
 
     override fun onDraw(canvas: Canvas) {
         val w = width.toFloat()
         val h = height.toFloat()
         if (w <= 0f || h <= 0f) return
-        val radius = min(w, h) * GLOW_RADIUS
-        paint.shader = RadialGradient(
-            w / 2f, h / 2f, radius,
-            intArrayOf(GLOW_CENTER, GLOW_MIDDLE, 0x00FFD54F),
-            floatArrayOf(0f, 0.55f, 1f),
-            Shader.TileMode.CLAMP,
-        )
-        canvas.drawCircle(w / 2f, h / 2f, radius, paint)
+        paint.shader = glowShader
+        canvas.drawCircle(w / 2f, h / 2f, glowRadius, paint)
     }
 }
 

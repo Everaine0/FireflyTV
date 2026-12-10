@@ -6,8 +6,7 @@ import com.firefly.tv.net.WeatherClient
 import com.firefly.tv.smb.SmbClient
 import com.firefly.tv.smb.SmbStore
 import java.io.BufferedOutputStream
-import java.io.BufferedReader
-import java.io.InputStreamReader
+import java.io.InputStream
 import java.io.OutputStream
 import java.net.InetSocketAddress
 import java.net.ServerSocket
@@ -80,39 +79,72 @@ class ConfigServer(
         sock.use { s ->
             s.soTimeout = 20_000
             try {
-                val input = BufferedReader(InputStreamReader(s.getInputStream(), StandardCharsets.UTF_8))
-                val requestLine = input.readLine() ?: return
+                val input = s.getInputStream()
+                val out = BufferedOutputStream(s.getOutputStream())
+                val requestLine = readHeaderLine(input) ?: return
                 val parts = requestLine.split(' ')
                 if (parts.size < 2) return
                 val method = parts[0].uppercase()
                 val path = parts[1]
 
-                // 读掉请求体
-                var contentLength = 0
+                // 头部按字节读到 \r\n，正文按 Content-Length 精确读那么多**字节**。
+                // 老实现用 BufferedReader + CharArray(contentLength)：字符数和字节数
+                // 会被 UTF-8 混淆（中文密码/地址会截断），而超大 Content-Length
+                // 还能直接申请一块巨型数组把内存打爆。
+                var contentLength = 0L
+                var headerBytes = 0
                 while (true) {
-                    val h = input.readLine() ?: break
+                    val h = readHeaderLine(input) ?: break
                     if (h.isEmpty()) break
+                    headerBytes += h.length + 2
+                    if (headerBytes > MAX_HEADER_BYTES) {
+                        respond(out, 431, "text/plain; charset=utf-8", "请求头太大")
+                        out.flush()
+                        return
+                    }
                     if (h.startsWith("Content-Length:", ignoreCase = true)) {
-                        contentLength = h.substringAfter(':').trim().toIntOrNull() ?: 0
+                        contentLength = h.substringAfter(':').trim().toLongOrNull() ?: 0L
                     }
                 }
-                val body = if (contentLength > 0) {
-                    val buf = CharArray(contentLength)
+                if (contentLength < 0L) contentLength = 0L
+                if (contentLength > MAX_BODY_BYTES.toLong()) {
+                    respond(out, 413, "text/plain; charset=utf-8", "请求内容太大")
+                    out.flush()
+                    return
+                }
+                val body = if (contentLength > 0L) {
+                    val bytes = ByteArray(contentLength.toInt())
                     var read = 0
-                    while (read < contentLength) {
-                        val n = input.read(buf, read, contentLength - read)
+                    while (read < bytes.size) {
+                        val n = input.read(bytes, read, bytes.size - read)
                         if (n <= 0) break
                         read += n
                     }
-                    String(buf, 0, read)
+                    String(bytes, 0, read, StandardCharsets.UTF_8)
                 } else ""
 
-                val out = BufferedOutputStream(s.getOutputStream())
                 route(method, path, body, out)
                 out.flush()
             } catch (_: Throwable) {
                 // 单个请求失败不影响服务
             }
+        }
+    }
+
+    /** 读一行 HTTP 头部。限制单行长度，避免恶意请求靠超长行吃内存。 */
+    private fun readHeaderLine(input: InputStream): String? {
+        val buf = java.io.ByteArrayOutputStream(128)
+        while (true) {
+            val b = input.read()
+            if (b < 0) {
+                if (buf.size() == 0) return null
+                return String(buf.toByteArray(), StandardCharsets.US_ASCII).trimEnd('\r')
+            }
+            if (b == '\n'.code) {
+                return String(buf.toByteArray(), StandardCharsets.US_ASCII).trimEnd('\r')
+            }
+            if (buf.size() >= MAX_HEADER_LINE_BYTES) throw java.io.IOException("header line too long")
+            buf.write(b)
         }
     }
 
@@ -145,17 +177,21 @@ class ConfigServer(
     /**
      * 保存前逐项实测。SMB 是必填项，天气是可选项（DESIGN §2）。
      *
-     * 天气做成可选的原因：老人看电视不依赖天气，而和风要单独申请 Key。
+     * 天气做成可选的原因：老人看电视不依赖天气，而心知要单独申请 Key。
      * 为了填天气而卡住「连 NAS 看电视」是反的。留空就跳过，填了就必须测通。
      * 返回 JSON：{"ok":bool,"smb":"...","weather":"..."}，成功项文案为「连接成功」。
      *
      * 页面上原来还有一个「先测试一下」按钮走 `/api/test`（只检查不保存），
      * 已按用户要求去掉：保存这条路本来就会实测，多一个按钮只是多一处要维护的入口。
+     *
+     * `@Synchronized`：配置页可能被连点，两个请求同时走 [SmbStore] 会互相踩；
+     * 试连结果用局部对象返回，不再用实例字段（那会让并发请求互相污染）。
      */
+    @Synchronized
     private fun save(p: Map<String, String>): String {
-        val smbMsg = testSmb(p)
-        val wMsg = testWeather(p)
-        if (smbMsg != null || wMsg != null) return result(smbMsg, wMsg)
+        val smb = testSmb(p)
+        val weather = testWeather(p)
+        if (smb.error != null || weather.error != null) return result(smb, weather)
 
         Config.saveSmb(
             ctx,
@@ -164,6 +200,8 @@ class ConfigServer(
                 p["user"].orEmpty(), p["pass"].orEmpty(), p["domain"].orEmpty(),
             ),
         )
+        // 换了 NAS / 共享 / 根目录 / 账号以后，旧的目录结构与集列表必须作废
+        Config.invalidateCache(ctx)
         Config.saveWeather(
             ctx,
             Config.Weather(p["wkey"].orEmpty(), p["wloc"].orEmpty()),
@@ -175,8 +213,15 @@ class ConfigServer(
             stop()
             onSaved()
         }.apply { isDaemon = true }.start()
-        return result(null, null)
+        return result(smb, weather)
     }
+
+    /** 一次试连的结果。用局部对象传递，避免实例字段被并发请求改写。 */
+    private class Check(
+        val error: String?,
+        val skipped: Boolean = false,
+        val detail: String? = null,
+    )
 
     /**
      * 组装回包。
@@ -186,39 +231,31 @@ class ConfigServer(
      * 会以为天气已经配好了，等发现电视上不显示天气又要重新排查一遍。
      * （同类问题之前出现过一次：配置页说「检查通过，正在开始播放」但其实没保存。）
      */
-    private fun result(smbMsg: String?, wMsg: String?): String {
-        val ok = smbMsg == null && wMsg == null
-        val smbText = smbMsg ?: if (smbSkipped) "没填，已跳过" else "连接成功"
-        val wText = wMsg ?: if (weatherSkipped) {
+    private fun result(smb: Check, weather: Check): String {
+        val ok = smb.error == null && weather.error == null
+        val smbText = smb.error ?: if (smb.skipped) "没填，已跳过" else "连接成功"
+        val wText = weather.error ?: if (weather.skipped) {
             "没填，已跳过（电视上不显示天气）"
         } else {
             // 试通时把「查到的是哪儿、现在多少度」带回去，
             // 用户能一眼看出地点填得对不对
-            weatherOkDetail ?: "连接成功"
+            weather.detail ?: "连接成功"
         }
         return """{"ok":$ok,"smb":${json(smbText)},"weather":${json(wText)}}"""
     }
 
-    /** 上一次 [testSmb] / [testWeather] 是不是「没填所以跳过」。 */
-    private var smbSkipped = false
-    private var weatherSkipped = false
-
-    /** 天气试连成功时的那句话（给 [result] 用）。 */
-    private var weatherOkDetail: String? = null
-
-    /** 返回 null = 通过（含"没填，跳过"），否则是给老人看的中文原因。 */
-    private fun testSmb(p: Map<String, String>): String? {
+    /** 返回 null 错误 = 通过，否则是给老人看的中文原因。 */
+    private fun testSmb(p: Map<String, String>): Check {
         val cfg = Config.Smb(
             p["host"].orEmpty(), p["share"].orEmpty(), p["root"].orEmpty(),
             p["user"].orEmpty(), p["pass"].orEmpty(), p["domain"].orEmpty(),
         )
-        smbSkipped = false
-        if (!cfg.ready) return "请填写 NAS 地址和共享文件夹名"
+        if (!cfg.ready) return Check("请填写 NAS 地址和共享文件夹名")
         return try {
             SmbStore.with(cfg) { it.probe() }
-            null
+            Check(null)
         } catch (t: Throwable) {
-            SmbClient.describe(t)
+            Check(SmbClient.describe(t))
         }
     }
 
@@ -227,20 +264,16 @@ class ConfigServer(
      *
      * 心知要**私钥 + 地点**两项，两项都没有默认值，所以只填一半就是填错了。
      */
-    private fun testWeather(p: Map<String, String>): String? {
+    private fun testWeather(p: Map<String, String>): Check {
         val key = p["wkey"].orEmpty().trim()
         val loc = p["wloc"].orEmpty().trim()
-        weatherSkipped = false
-        weatherOkDetail = null
         if (key.isBlank() && loc.isBlank()) {
-            weatherSkipped = true
-            return null // 可选，留空即跳过
+            return Check(null, skipped = true) // 可选，留空即跳过
         }
-        if (key.isBlank()) return "填了地点但没填天气私钥"
-        if (loc.isBlank()) return "填了私钥但没填城市或坐标"
+        if (key.isBlank()) return Check("填了地点但没填天气私钥")
+        if (loc.isBlank()) return Check("填了私钥但没填城市或坐标")
         val verdict = WeatherClient.test(Config.Weather(key, loc))
-        if (verdict.ok) weatherOkDetail = verdict.message
-        return if (verdict.ok) null else verdict.message
+        return if (verdict.ok) Check(null, detail = verdict.message) else Check(verdict.message)
     }
 
     // ---- HTTP 小工具 ----
@@ -301,6 +334,15 @@ class ConfigServer(
     }
 
     companion object {
+        /** 配置表单只有几个字段，64KB 封顶；再大就按恶意/异常请求拒绝。 */
+        const val MAX_BODY_BYTES = 64 * 1024
+
+        /** 头部总量上限（含请求行），防止无限长头部占着线程。 */
+        private const val MAX_HEADER_BYTES = 16 * 1024
+
+        /** 单行头部上限。 */
+        private const val MAX_HEADER_LINE_BYTES = 8 * 1024
+
         /** 手机要访问的地址：电视在局域网里的 IP。 */
         fun localIpv4(): String? {
             return try {
@@ -418,7 +460,7 @@ class ConfigServer(
 
 <section>
   <h2>二、天气预报（可以不填）</h2>
-  <p class="hint" style="margin:0 0 12px">不填也能正常看电视，只是按 OK 时看不到天气、也不会播报天气。
+  <p class="hint" style="margin:0 0 12px">不填也能正常看电视，只是按 OK 时看不到天气。
      填了会当场试连一次。</p>
   <label>心知天气 私钥</label>
   <input id="wkey" autocomplete="off" autocapitalize="off">
@@ -429,7 +471,7 @@ class ConfigServer(
     有些地名套餐里没权限（保存时会提示「这个地点查不了」），这时改用坐标</div>
 </section>
 
-<button id="btnSave" type="button"><span id="spin"></span>保存并开始使用</button>
+<button id="btnSave" type="button"><span id="spin"></span><span id="btnText">保存并开始使用</span></button>
 <div id="bar"></div>
 <div class="msg" id="msg"></div>
 
@@ -445,7 +487,11 @@ const t = qs.get('t') || '';
 
 function body() {
   const o = new URLSearchParams();
-  ids.forEach(id => o.set(id, document.getElementById(id).value.trim()));
+  ids.forEach(id => {
+    const v = document.getElementById(id).value;
+    // 密码**不能 trim**：首尾空格是密码的一部分，砍了就会保存成错的密码。
+    o.set(id, id === 'pass' ? v : v.trim());
+  });
   o.set('t', t);
   return o.toString();
 }
@@ -455,8 +501,11 @@ function show(text, ok) {
 }
 async function call(path, btn, okText) {
   btn.disabled = true;
-  const old = btn.textContent;
-  btn.textContent = '正在检查…';
+  // 只改 #btnText 的文字，绝不能改 btn.textContent ——
+  // 那样会把按钮里的 #spin 转圈元素整个删掉，保存一次后就没反馈了。
+  const label = document.getElementById('btnText');
+  const old = label.textContent;
+  label.textContent = '正在检查…';
   msg.className = 'msg';
   try {
     const r = await fetch(path, {
@@ -473,7 +522,7 @@ async function call(path, btn, okText) {
     return false;
   } finally {
     btn.disabled = false;
-    btn.textContent = old;
+    label.textContent = old;
   }
 }
 
@@ -487,12 +536,13 @@ function busy(on) {
 }
 
 document.getElementById('btnSave').onclick = async e => {
+  const btn = document.getElementById('btnSave');
   busy(true);
   msg.className = 'msg';
-  const ok = await call('/api/save', e.target, '已保存，电视马上开始播放…');
+  const ok = await call('/api/save', btn, '已保存，电视马上开始播放…');
   busy(false);
   if (ok) {
-    document.getElementById('btnSave').disabled = true;
+    btn.disabled = true;
   }
 };
 </script>

@@ -13,7 +13,7 @@ import android.widget.TextView
 
 /**
  * OK 键浮层（DESIGN §3）：时间 + 日历 + 天气 + 当前剧集名。
- * 约 10 秒淡出，由 MainActivity 用 Handler 控制，销毁时必须 removeCallbacks。
+ * 约 10 秒淡出，由 PlaybackController 用 Handler 控制，销毁时必须 removeCallbacks。
  *
  * ## 布局：信息卡片，不是「一屏黑底 + 中间几行字」
  *
@@ -67,6 +67,7 @@ class OverlayScreen(context: Context) : FrameLayout(context) {
 
     private val card = LinearLayout(context)
     private val weatherRow = LinearLayout(context)
+    private var bottomDivider: View? = null
 
     init {
         isClickable = true
@@ -93,6 +94,17 @@ class OverlayScreen(context: Context) : FrameLayout(context) {
         ui.text(tomorrow, 26f)
         ui.text(current, 32f)
         ui.text(warning, 24f)
+
+        // 电视 overscan/长剧名都可能把一行撑出卡片：统一限宽、最多两行、末尾省略。
+        dateLine.maxWidth = ui.widthFraction(0.72f)
+        dateLine.maxLines = 2
+        dateLine.ellipsize = android.text.TextUtils.TruncateAt.END
+        current.maxWidth = ui.widthFraction(0.72f)
+        current.maxLines = 2
+        current.ellipsize = android.text.TextUtils.TruncateAt.END
+        warning.maxWidth = ui.widthFraction(0.72f)
+        warning.maxLines = 2
+        warning.ellipsize = android.text.TextUtils.TruncateAt.END
 
         // 渐变底：上方能看到画面，下方压暗保证文字对比度
         background = GradientDrawable(
@@ -126,16 +138,18 @@ class OverlayScreen(context: Context) : FrameLayout(context) {
         card.addView(today, ui.vertical(0, top = 14))
         card.addView(tomorrow, ui.vertical(0, top = 6))
 
-        card.addView(divider(), ui.vertical(0, top = 26))
+        bottomDivider = divider().also { card.addView(it, ui.vertical(0, top = 26)) }
         card.addView(current, ui.vertical(0, top = 26))
         card.addView(warning, ui.vertical(0, top = 14))
 
-        // 卡片给一个最小宽度，否则内容少的时候会缩成一条窄条，看起来像没排好版
+        // 卡片给一个最小宽度，否则内容少的时候会缩成一条窄条，看起来像没排好版。
+        // 注意必须设在 card 上：LayoutParams 上那个 minimumWidth 根本不是 View 的属性。
+        card.minimumWidth = ui.widthFraction(0.46f)
         addView(card, LayoutParams(
             LayoutParams.WRAP_CONTENT,
             LayoutParams.WRAP_CONTENT,
             Gravity.CENTER,
-        ).apply { minimumWidth = ui.widthFraction(0.46f) })
+        ))
 
         // 5% 安全边距：电视 overscan 会裁掉贴边内容（DESIGN §7）
         setPadding(ui.px(54), ui.px(30), ui.px(54), ui.px(30))
@@ -158,6 +172,8 @@ class OverlayScreen(context: Context) : FrameLayout(context) {
         bind(tomorrow, c.tomorrow.isNotBlank())
         bind(current, c.current.isNotBlank())
         bind(warning, c.warning.isNotBlank())
+        bottomDivider?.visibility =
+            if (c.current.isBlank() && c.warning.isBlank()) View.GONE else View.VISIBLE
     }
 
     private fun bind(v: View, visible: Boolean) {

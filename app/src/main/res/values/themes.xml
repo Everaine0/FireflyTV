@@ -13,21 +13,4 @@
         <item name="android:windowLayoutInDisplayCutoutMode">shortEdges</item>
     </style>
 
-    <style name="TextBody">
-        <item name="android:textColor">@color/fg</item>
-        <item name="android:textSize">24sp</item>
-        <item name="android:includeFontPadding">false</item>
-    </style>
-
-    <style name="TextMajor">
-        <item name="android:textColor">@color/fg</item>
-        <item name="android:textSize">32sp</item>
-        <item name="android:includeFontPadding">false</item>
-    </style>
-
-    <style name="TextHuge">
-        <item name="android:textColor">@color/fg</item>
-        <item name="android:textSize">64sp</item>
-        <item name="android:includeFontPadding">false</item>
-    </style>
 </resources>

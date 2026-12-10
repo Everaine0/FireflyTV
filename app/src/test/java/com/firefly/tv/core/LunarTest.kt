@@ -160,6 +160,21 @@ class LunarTest {
     }
 
     @Test
+    fun `腊月最后一天是除夕_29天和30天都要认`() {
+        // 2025-01-28 是甲辰年腊月廿九（腊月只有 29 天），第二天就是春节
+        assertEquals("除夕", infoOf(2025, 1, 28).festival)
+        assertEquals("廿九", infoOf(2025, 1, 28).lunarShort)
+        // 2024-02-09 是癸卯年腊月三十（腊月 30 天），第二天是 2024 年春节
+        assertEquals("除夕", infoOf(2024, 2, 9).festival)
+        assertEquals("三十", infoOf(2024, 2, 9).lunarShort)
+        // 2026-02-16 是乙巳年腊月廿九（连续几年没有大年三十），同样是除夕
+        assertEquals("除夕", infoOf(2026, 2, 16).festival)
+        assertEquals("廿九", infoOf(2026, 2, 16).lunarShort)
+        // 春节当天是「春节」，不是除夕
+        assertEquals("春节", infoOf(2026, 2, 17).festival)
+    }
+
+    @Test
     fun `节气落在正确的日子`() {
         // 期望值对照公开万年历
         assertEquals("立春", infoOf(2026, 2, 4).term)

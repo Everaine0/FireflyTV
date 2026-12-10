@@ -58,13 +58,39 @@ import android.util.Log
  * 那才是能改的东西。
  */
 object ReadStats {
-    @Volatile var relocatedOpens: Long = 0
-    @Volatile var readCalls: Long = 0
-    @Volatile var readBytes: Long = 0
-    @Volatile var segmentCrossings: Long = 0
+    private val opens = java.util.concurrent.atomic.AtomicLong()
+    private val calls = java.util.concurrent.atomic.AtomicLong()
+    private val bytes = java.util.concurrent.atomic.AtomicLong()
+    private val crossings = java.util.concurrent.atomic.AtomicLong()
+
+    var relocatedOpens: Long
+        get() = opens.get()
+        set(v) { opens.set(v) }
+
+    var readCalls: Long
+        get() = calls.get()
+        set(v) { calls.set(v) }
+
+    var readBytes: Long
+        get() = bytes.get()
+        set(v) { bytes.set(v) }
+
+    var segmentCrossings: Long
+        get() = crossings.get()
+        set(v) { crossings.set(v) }
 
     fun reset() {
-        relocatedOpens = 0; readCalls = 0; readBytes = 0; segmentCrossings = 0
+        opens.set(0); calls.set(0); bytes.set(0); crossings.set(0)
+    }
+
+    internal fun noteRead(done: Int, crossedSegment: Boolean) {
+        calls.incrementAndGet()
+        bytes.addAndGet(done.toLong())
+        if (crossedSegment) crossings.incrementAndGet()
+    }
+
+    internal fun noteRelocated() {
+        opens.incrementAndGet()
     }
 
     /** 平均每次读多少字节（0 = 还没读过）。 */
@@ -130,9 +156,9 @@ class MoovRelocatingSource private constructor(
     override fun read(offset: Long, buf: ByteArray, bufOffset: Int, len: Int): Int {
         if (offset < 0 || offset >= size) return -1
 
-        ReadStats.readCalls++
         var done = 0
         var pos = offset
+        var crossed = false
         while (done < len && pos < size) {
             // 定位虚拟偏移落在哪一段
             var seg: Segment? = null
@@ -143,7 +169,7 @@ class MoovRelocatingSource private constructor(
                 }
             }
             if (seg == null) break
-            if (done > 0) ReadStats.segmentCrossings++
+            if (done > 0) crossed = true
 
             val inSeg = pos - seg.virtualStart
             val n = minOf((len - done).toLong(), seg.length - inSeg).toInt()
@@ -173,7 +199,7 @@ class MoovRelocatingSource private constructor(
             done += got
             pos += got
         }
-        ReadStats.readBytes += done
+        ReadStats.noteRead(done, crossed)
         return if (done == 0) -1 else done
     }
 
@@ -216,13 +242,16 @@ class MoovRelocatingSource private constructor(
 
         /** 需要搬 moov 时才会被调用（本来就在头部的文件原样返回，不计入）。 */
         internal fun noteRelocated() {
-            ReadStats.relocatedOpens++
+            ReadStats.noteRelocated()
         }
 
         private const val MAX_HEADER_BYTES = 32L * 1024 * 1024 // 只扫前 32MB 的 box 头
 
         /** moov 超过这个大小就不做偏移改写了（正常 moov 是几百 KB 到几 MB）。 */
-        private const val MAX_PATCH_BYTES = 64L * 1024 * 1024
+        private const val MAX_PATCH_BYTES = 32L * 1024 * 1024
+
+        /** `stco` 是 32 位无符号偏移；超过它就没有安全的写法。 */
+        private const val MAX_STCO_OFFSET = 0xFFFFFFFFL
 
         /** 会往下递归的容器 box；其余当叶子。 */
         private val CONTAINER_BOXES = setOf(
@@ -363,14 +392,26 @@ class MoovRelocatingSource private constructor(
         private fun patchStco(b: ByteArray, off: Int, size: Int, delta: Long): Int {
             if (size < CHUNK_TABLE_HEADER) return 0
             val n = readUInt32(b, off + CHUNK_COUNT_OFFSET).toInt()
-            var done = 0
+            // 先整表检查一遍，任何一项超出 32 位无符号范围就**整表放弃**：
+            // 部分改写会让一半 chunk 指向错误位置，比不改更糟。
             for (i in 0 until n) {
                 val p = off + CHUNK_TABLE_HEADER + 4 * i
                 if (p + 4 > off + size || p + 4 > b.size) break
                 val old = readUInt32(b, p)
                 val nv = old + delta
-                if (nv < 0 || nv > MAX_PATCH_OFFSET) continue
-                writeUInt32(b, p, nv)
+                if (nv < 0 || nv > MAX_STCO_OFFSET) {
+                    Log.w(
+                        TAG,
+                        "stco 第 $i 项改写后是 $nv，超出 32 位上限 $MAX_STCO_OFFSET，放弃整表改写",
+                    )
+                    return 0
+                }
+            }
+            var done = 0
+            for (i in 0 until n) {
+                val p = off + CHUNK_TABLE_HEADER + 4 * i
+                if (p + 4 > off + size || p + 4 > b.size) break
+                writeUInt32(b, p, readUInt32(b, p) + delta)
                 done++
             }
             return done
@@ -472,16 +513,8 @@ class MoovRelocatingSource private constructor(
                     return null
                 }
 
-                // 只关心这几种顶层 box，其余（free/skip/wide 等）照样计入
-                if (type == "ftyp" || type == "moov" || type == "mdat" || type == "free" || type == "skip" || type == "wide") {
-                    atoms += Atom(type, pos, size)
-                } else {
-                    // 未知顶层 box：仍然记下来，重排时保留原样
-                    atoms += Atom(type, pos, size)
-                }
-
-                // ftyp/moov/mdat 都拿到了就不必再往后扫
-                if (atoms.any { it.type == "moov" } && atoms.any { it.type == "mdat" }) break
+                // 未知顶层 box 也照样记下来，重排时保留原样。
+                atoms += Atom(type, pos, size)
 
                 pos += size
             }

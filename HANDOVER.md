@@ -2,9 +2,12 @@
 
 最后更新：2026-12-05 ｜ 当前版本 1.2.1（versionCode 10）｜ code commit `6467412` ｜ tag `v1.2.1`
 
+> 当前工作树包含架构重做（MainActivity 分层、播放器单线程 Actor、双 SMB 连接等），
+> Release `v1.2.1` 仍是上一发布包；本轮构建产物未重新发版。
+
 ## 仓库与发布
 
-- Gitea：`http://8.146.238.150:10200/everaine/firefly-tv`，分支 `main`。
+- Gitea：`<内网 Gitea 仓库>`（`everaine/firefly-tv`，分支 `main`）。
 - GitHub 镜像：`https://github.com/Everaine0/FireflyTV`（公开）；`main` 与 tags 同步，
   Release `v1.2.1` 提供 `FireflyTV-v1.2.1.apk`：
   `https://github.com/Everaine0/FireflyTV/releases/tag/v1.2.1`。
@@ -38,7 +41,7 @@ ANDROID_HOME='D:\AndroidSDK' WIN_ROOT='E:\firefly-build' \
 - JDK：`C:\Program Files\Microsoft\jdk-17.0.18.8-hotspot`
 - SDK：`D:\AndroidSDK`（build-tools 36.1.0 / platforms 34）
 - Gradle：`%USERPROFILE%\.gradle\wrapper\dists\gradle-8.11.1-bin\...`
-- 验证结果：304 项单测 0 失败；release 构建正常（缓存热、R8 正常）。
+- 验证结果：322 项单测 0 失败；debug / androidTest / release（R8）构建正常。
 - `scripts/win-build.sh` 在 WSL 侧先建 `build/apk`，否则 `.bat` 的产物回拷会静默失败；
   该脚本有可执行位（755），其余脚本按 README 用 `bash scripts/xxx.sh` 调用。
 
@@ -88,8 +91,10 @@ GitHub 全量 clone `Bilibili/FFmpeg` 太慢（十几分钟还没完），改用
 
 ## 测试与验证
 
-- 单测：`testDebugUnitTest` 304 项，0 失败（2026-12-05；`ShowEndGateTest` 9 项，
-  1.2.1 的 `KeyGuardTest` 新增「慢一拍的第二次按键」与「窗口钉在 800ms」2 项，共 7 项）。
+- 单测：`testDebugUnitTest` 322 项，0 失败（2026-12 架构重做后；新增播放错误策略、
+  按键透传/标题/天气缓存策略、多季路径、除夕、FF2 缓存等用例）。
+- 架构：`MainActivity` 为薄壳，下面是 `PlaybackController` + `ScreenHost` + `MediaRepository`；
+  `IjkPlaybackEngine` 是单线程 Actor，播放与扫描使用两条独立 SMB 连接。TTS 与字幕已删除。
 - Release APK：`versionCode 10 / versionName 1.2.1`，minSdk 21 / targetSdk 34，
   native-code 三个 ABI，debug 签名；AVD API 22/x86 安装启动正常（开机页版本号已是 1.2.1）。
 - 模拟器实测（AVD，NAS 指向不可达地址）：
@@ -120,8 +125,9 @@ GitHub 全量 clone `Bilibili/FFmpeg` 太慢（十几分钟还没完），改用
   `docs/images/end.png`（1.2.0 剧终页）。AVD 1920×1080/density 320；配置用 `scripts/push-prefs.sh` +
   `build/tmp/fake-prefs.xml`（gitignored）。过渡页/剧终页截图都是在 debug 预览里隐藏 SurfaceView 后拍的：
   模拟器软件渲染下独立 surface 会盖住普通 View；**release 包没有预览代码**，真实电视上视频层和过渡层正常叠加。
-- 未验证：插桩测试（需要真实 NAS + `local.properties`）、真机 4K 帧率、中文 TTS、
-  长虹设置键 keyCode、主屏抢占、https 直播源真机网络。相关结论见 `docs/DESIGN.md` §10 与风险清单。
+- 未验证：插桩测试（需要真实 NAS + `local.properties`）、真机 4K 帧率、
+  长虹设置键 keyCode、主屏抢占、https 直播源真机网络。相关结论见 `docs/DESIGN.md` 的
+  「已知限制与待真机确认」。TTS 与字幕已从代码和文档移除。
 
 ## 模拟器
 
@@ -146,7 +152,7 @@ AVD：`firefly_tv`（API 22 / x86 / 1920×1080 / density 320）。安装：
 3. 上传资产：文件名固定为 `FireflyTV-v<版本>.apk`；每个 Release **只放本版本 APK**，
    不再上传上一版回滚包。回滚说明链接到上一版 Release（历史版本各自独立发布）。
    记录 SHA-256。
-4. Release 页面：`https://gitea.local.zleap.fyi/everaine/firefly-tv/releases/tag/v1.2.1`。
+4. Release 页面：`<内网 Gitea 仓库>/everaine/firefly-tv/releases/tag/v1.2.1`。
    GitHub 同步建同一个 tag 的 Release，资产命名与 Gitea 一致。
 
 ## 回滚
@@ -170,7 +176,7 @@ AVD：`firefly_tv`（API 22 / x86 / 1920×1080 / density 320）。安装：
   `KeyGuard.WINDOW_MS`；别顺手把上下翻页的 0.4 秒动画也改掉，两者现在不是同一个数。
 - **剧终页只在整部剧的最后一集正常播完时出现**（`ShowEndGate.isLastEpisode`）；最后一集文件损坏
   走 `skipBrokenEpisode`，仍按 §8 换下一部剧 —— 别把「打不开」改成「本剧播完」，否则会从头再撞坏文件。
-- 剧终页的倒计时回调归 `MainActivity.endTick` 管：任何导航/故障/配置页/重新起播都必须先
+- 剧终页的倒计时回调归 `PlaybackController.endTick` 管：任何导航/故障/配置页/重新起播都必须先
   `stopShowEnd()`，`onPause` 要撤、`onResume` 再挂；否则倒计时会在别的画面背后把播放重新打开。
 - **开机页最短 5 秒必须从首次 `dispatchDraw` 算**，不能从 `show()` 算：onCreate 到窗口出画
   可能差几秒，按调用时刻计会让用户看到的动画短一截（1.1.2 及以前的实测反馈「2 秒就没了」）。
@@ -204,11 +210,11 @@ AVD：`firefly_tv`（API 22 / x86 / 1920×1080 / density 320）。安装：
 - 下次重编内核：`bash scripts/build-ijkplayer.sh` 会从 `extra/` 重铺源码并重编；
   AAR 仍在，普通 `win-build.sh` 不受影响，只是第一次构建要重新生成 Gradle 缓存，会慢一些。
 - 仍占空间、但**不是缓存**（删前要确认）：`build/ijkbuild/android-ndk-r10e` 3.4 GB、
-  AVD `firefly_tv` 用户数据约 14 GB、`genie_test` AVD 6.9 GB、Gradle 8.11.1 发行版 0.9 GB。
+  AVD `firefly_tv` 用户数据约 14 GB、Gradle 8.11.1 发行版 0.9 GB。
 
 ## 待确认
 
-- 真机 4K 帧率、中文 TTS、设置键 keyCode、长虹主屏抢占。
+- 真机 4K 帧率、设置键 keyCode、长虹主屏抢占。
 - https 直播源在真实网络下的起播。
 - 老人实际观感：开机页 1.1.2 左侧遥控器 + 右侧三行提示、开机页 5 秒、过渡页 0.4 秒；
   1.2.1 的方向键防抖 800ms 是否够用、会不会让故意连按换剧觉得慢，还需要真机观察。

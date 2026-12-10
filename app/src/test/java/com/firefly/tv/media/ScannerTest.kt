@@ -95,6 +95,28 @@ class ScannerTest {
         assertTrue(Scanner.isLooseShow("合集.mp4", ""))
     }
 
+    @Test
+    fun `多季剧集的路径要保留季目录`() {
+        // episodesDetailed 在多季结构下返回的是「季/集名」，episodePath 必须原样拼进去；
+        // 少了季这一层就会去 库/剧/集名 找文件，整季都打不开。
+        assertEquals(
+            "测试/剧名/第1季/01.mp4",
+            Scanner.episodePath(lib, "剧名", "第1季/01.mp4"),
+        )
+        assertEquals(
+            "测试/剧名/Season 2/EP03.mkv",
+            Scanner.episodePath(lib, "剧名", "Season 2/EP03.mkv"),
+        )
+    }
+
+    @Test
+    fun `显示名去掉视频后缀_其它名字原样返回`() {
+        assertEquals("霸王别姬", Scanner.displayName("霸王别姬.mp4"))
+        assertEquals("猫和老鼠", Scanner.displayName("猫和老鼠.MKV"))
+        assertEquals("电视剧", Scanner.displayName("电视剧"))
+        assertEquals("央视.m3u", Scanner.displayName("央视.m3u"))
+    }
+
     /**
      * 「按内容探测」必须有总时限。
      *

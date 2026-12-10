@@ -4,6 +4,7 @@ import android.content.Context
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.os.SystemClock
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
@@ -42,6 +43,23 @@ class SwitchFlash(context: Context) : FrameLayout(context) {
     private val bar = PulseBar(context)
     private val edge = View(context)
 
+    // 背景是常驻对象：applyMode 每次只换引用，不再 new GradientDrawable
+    private val libBg = GradientDrawable(
+        GradientDrawable.Orientation.TOP_BOTTOM,
+        intArrayOf(LIB_TOP, LIB_BOTTOM),
+    )
+    private val pageBg = GradientDrawable(
+        GradientDrawable.Orientation.TOP_BOTTOM,
+        intArrayOf(PAGE_TOP, PAGE_BOTTOM),
+    )
+    private val edgeBg = GradientDrawable(
+        GradientDrawable.Orientation.LEFT_RIGHT,
+        intArrayOf(0x00FFD54F, 0xCCFFD54F.toInt(), 0x00FFD54F),
+    )
+
+    /** 布局/动画代次：stop/retarget 之后 late post 不能把旧页面拉回来。 */
+    private var showSeq = 0
+
     private val gate = FlashGate()
     private var mode = Mode.NONE
     private var direction = 1
@@ -55,11 +73,13 @@ class SwitchFlash(context: Context) : FrameLayout(context) {
 
     /** 用户按键换库：显示整屏过渡页。 */
     fun showLibrary(dir: Int, nameText: String) {
+        showSeq++
+        val seq = showSeq
         direction = if (dir < 0) -1 else 1
         mode = Mode.LIBRARY
         firstFrame = false
         dismissing = false
-        gate.show(System.currentTimeMillis())
+        gate.show(SystemClock.elapsedRealtime())
         name.text = nameText
         arrow.text = if (direction > 0) ARROW_RIGHT else ARROW_LEFT
         subtitle.text = SUBTITLE_OPENING
@@ -71,8 +91,8 @@ class SwitchFlash(context: Context) : FrameLayout(context) {
         translationY = 0f
         alpha = 0f
         post {
-            // stop()/故障让位可能发生在这一帧之前：别再把它拉回屏幕
-            if (mode != Mode.LIBRARY || visibility != VISIBLE) return@post
+            // stop()/故障让位/retarget 可能发生在这一帧之前：别再把它拉回屏幕
+            if (seq != showSeq || mode != Mode.LIBRARY || visibility != VISIBLE) return@post
             translationX = direction * width.toFloat()
             alpha = 1f
             animate().translationX(0f)
@@ -89,8 +109,9 @@ class SwitchFlash(context: Context) : FrameLayout(context) {
             showLibrary(dir, nameText)
             return
         }
+        showSeq++
         val next = if (dir < 0) -1 else 1
-        gate.retarget(System.currentTimeMillis())
+        gate.retarget(SystemClock.elapsedRealtime())
         firstFrame = false
         name.text = nameText
         subtitle.text = SUBTITLE_OPENING
@@ -119,7 +140,7 @@ class SwitchFlash(context: Context) : FrameLayout(context) {
     fun notifyFirstFrame() {
         if (mode != Mode.LIBRARY || !isShowing()) return
         firstFrame = true
-        val reason = gate.exitReason(System.currentTimeMillis(), firstFrame, false)
+        val reason = gate.exitReason(SystemClock.elapsedRealtime(), firstFrame, false)
         if (reason != null) dismiss()
     }
 
@@ -131,6 +152,8 @@ class SwitchFlash(context: Context) : FrameLayout(context) {
     /** 上下换剧/换台：半透明单向翻页，不写字。 */
     fun showPage(dir: Int) {
         if (mode == Mode.LIBRARY && isShowing()) return
+        showSeq++
+        val seq = showSeq
         direction = if (dir < 0) -1 else 1
         mode = Mode.PAGE
         firstFrame = false
@@ -143,8 +166,8 @@ class SwitchFlash(context: Context) : FrameLayout(context) {
         translationX = 0f
         alpha = 0f
         post {
-            // 同 LIBRARY：被 stop() 取消后不要再启动翻页动画
-            if (mode != Mode.PAGE || visibility != VISIBLE) return@post
+            // 同 LIBRARY：被 stop()/retarget 取消后不要再启动翻页动画
+            if (seq != showSeq || mode != Mode.PAGE || visibility != VISIBLE) return@post
             translationY = direction * height.toFloat()
             alpha = 1f
             animate().translationY(-direction * height.toFloat())
@@ -161,6 +184,7 @@ class SwitchFlash(context: Context) : FrameLayout(context) {
 
     /** 销毁/配置页接管时立即收起：停定时器、取消动画、不触发任何回调。 */
     fun stop() {
+        showSeq++
         removeCallbacks(tick)
         animate().cancel()
         visibility = GONE
@@ -175,7 +199,7 @@ class SwitchFlash(context: Context) : FrameLayout(context) {
     private val tick = object : Runnable {
         override fun run() {
             if (mode != Mode.LIBRARY || visibility != VISIBLE || dismissing) return
-            val now = System.currentTimeMillis()
+            val now = SystemClock.elapsedRealtime()
             bar.phase = ((now - gate.shownAt) % PULSE_MS).toFloat() / PULSE_MS
             val reason = gate.exitReason(now, firstFrame, false)
             if (reason != null) dismiss() else postDelayed(this, TICK_MS)
@@ -215,27 +239,18 @@ class SwitchFlash(context: Context) : FrameLayout(context) {
     private fun applyMode() {
         when (mode) {
             Mode.LIBRARY -> {
-                background = GradientDrawable(
-                    GradientDrawable.Orientation.TOP_BOTTOM,
-                    intArrayOf(LIB_TOP, LIB_BOTTOM),
-                )
+                background = libBg
                 content.visibility = VISIBLE
                 edge.visibility = GONE
             }
             Mode.PAGE -> {
-                background = GradientDrawable(
-                    GradientDrawable.Orientation.TOP_BOTTOM,
-                    intArrayOf(PAGE_TOP, PAGE_BOTTOM),
-                )
+                background = pageBg
                 content.visibility = GONE
                 edge.visibility = VISIBLE
                 val lp = edge.layoutParams as LayoutParams
                 lp.gravity = if (direction > 0) Gravity.TOP else Gravity.BOTTOM
                 edge.layoutParams = lp
-                edge.background = GradientDrawable(
-                    GradientDrawable.Orientation.LEFT_RIGHT,
-                    intArrayOf(0x00FFD54F, 0xCCFFD54F.toInt(), 0x00FFD54F),
-                )
+                edge.background = edgeBg
             }
             Mode.NONE -> {
                 background = null
@@ -281,10 +296,7 @@ class SwitchFlash(context: Context) : FrameLayout(context) {
 
         addView(content, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT, Gravity.CENTER))
 
-        edge.background = GradientDrawable(
-            GradientDrawable.Orientation.LEFT_RIGHT,
-            intArrayOf(0x00FFD54F, 0xCCFFD54F.toInt(), 0x00FFD54F),
-        )
+        edge.background = edgeBg
         addView(edge, LayoutParams(LayoutParams.MATCH_PARENT, ui.px(2), Gravity.TOP))
 
         // 5% 安全边距：电视 overscan 会裁掉贴边内容

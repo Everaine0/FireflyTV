@@ -4,7 +4,7 @@ package com.firefly.tv.ui
  * 方向键防抖：老人容易连按，而每一次换库都可能是一轮 SMB 列目录。
  *
  * 规则：第一次按下立刻放行，之后 [WINDOW_MS] 内的后续方向键忽略。
- * 长按连发（repeatCount > 0）已经在 MainActivity 里单独吞掉，这里只处理首次按下。
+ * 长按连发（repeatCount > 0）已经在 PlaybackController.handleKey 里单独吞掉，这里只处理首次按下。
  * OK、设置/信息键不走这里。
  *
  * ## 窗口为什么是 800ms

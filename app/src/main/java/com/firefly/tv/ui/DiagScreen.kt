@@ -29,8 +29,7 @@ import android.widget.TextView
  * 另外一行是 [UiScale] 的自述：4K 电视上「界面缩在中间」的根因就在那里，
  * 这一行能直接看出这台电视的逻辑分辨率和 density 是否自洽。
  *
- * 打开方式见 `MainActivity.dispatchKeyEvent`：遥控器「信息/菜单」键，
- * 或者**长按 OK**（任何遥控器都能用）。
+ * 打开方式见 `PlaybackController.handleKey`：双击遥控器「设置/信息」键。
  */
 class DiagScreen(context: Context) : FrameLayout(context) {
 
@@ -95,6 +94,9 @@ class DiagScreen(context: Context) : FrameLayout(context) {
                 setTextColor(Color.WHITE)
                 includeFontPadding = false
                 gravity = Gravity.START
+                maxWidth = ui.widthFraction(0.62f)
+                maxLines = 2
+                ellipsize = android.text.TextUtils.TruncateAt.END
             }
             val row = LinearLayout(context).apply {
                 orientation = LinearLayout.HORIZONTAL
@@ -124,11 +126,13 @@ class DiagScreen(context: Context) : FrameLayout(context) {
             ViewGroup.LayoutParams.WRAP_CONTENT,
         ).apply { topMargin = ui.px(14) })
 
+        // minimumWidth 是 View 的属性，不是 LayoutParams 的；设在 card 上才生效。
+        card.minimumWidth = ui.widthFraction(0.52f)
         addView(card, LayoutParams(
             LayoutParams.WRAP_CONTENT,
             LayoutParams.WRAP_CONTENT,
             Gravity.CENTER,
-        ).apply { minimumWidth = ui.widthFraction(0.52f) })
+        ))
 
         // 5% 安全边距：电视 overscan 会裁掉贴边内容（DESIGN §7）。
         // 12 行内容刚好放得下（1080p 实测 ≈ 973px / 1080px）。

@@ -14,12 +14,12 @@ import com.firefly.tv.core.NaturalOrder
  *
  * 文本格式（一行一条记录，`|` 分隔字段，`\t` 分隔集名）：
  * ```
- * FF1
+ * FF2
  * at=1699999999
  * lib=1|IPTV|央视.m3u
  * sh=电视剧|娘道|大宅门
  * ch=IPTV|CCTV1|http://...
- * ep=娘道|0|01.mp4\t02.mp4
+ * ep=电视剧|娘道|0|01.mp4\t02.mp4
  * ```
  * 解析遇到不认识的记录直接跳过，绝不抛异常 ——
  * 缓存坏掉的正确表现是「当作没有缓存」，而不是打不开电视。
@@ -27,7 +27,7 @@ import com.firefly.tv.core.NaturalOrder
 object LibraryCache {
 
     /** 结构变了就 +1，旧缓存自动作废。 */
-    const val VERSION = "FF1"
+    const val VERSION = "FF2"
 
     private const val PREFIX_LIB = "lib"
     private const val PREFIX_SH = "sh"
@@ -39,6 +39,15 @@ object LibraryCache {
     private const val EPISODE_SEP = '\t'
     private const val LINE_SEP = '\n'
 
+    /**
+     * 集缓存的键：库名 + 剧名。
+     *
+     * 为什么必须带库名：两个库完全可能各有一部《西游记》，只按剧名存会把
+     * 后一部剧的集列表盖到前一部头上，「上一集/下一集」就跳到了别的库的文件。
+     * 用控制字符当分隔符，正常片名里不会出现。
+     */
+    fun episodeKey(lib: String, show: String): String = "$lib\u0001$show"
+
     /** 一部剧的集列表。[byContent] = 后缀名不可信、靠内容探出来的，不可跨次复用。 */
     class Episodes(val names: List<String>, val byContent: Boolean)
 
@@ -47,7 +56,7 @@ object LibraryCache {
         val libraries: List<Library>,
         /** 库名 → 该库的剧列表（视频库）。 */
         val shows: Map<String, List<String>>,
-        /** 剧名 → 集列表。剧名在同一 NAS 下唯一，所以不按库分组。 */
+        /** [episodeKey] → 集列表。 */
         val episodes: Map<String, Episodes>,
         /** 库名 → 频道列表（直播库）。 */
         val channels: Map<String, List<Library.Channel>>,
@@ -67,8 +76,8 @@ object LibraryCache {
          * 某部剧已知的集。只有「靠后缀认出来的」才敢直接复用 ——
          * 靠内容探出来的那次可能只探了一部分，复用会把整集整集地丢掉。
          */
-        fun episodesOf(show: String): List<String>? =
-            episodes[show]?.takeIf { !it.byContent }?.names?.takeIf { it.isNotEmpty() }
+        fun episodesOf(lib: String, show: String): List<String>? =
+            episodes[episodeKey(lib, show)]?.takeIf { !it.byContent }?.names?.takeIf { it.isNotEmpty() }
     }
 
     private val EMPTY = Snapshot(0L, emptyList(), emptyMap(), emptyMap(), emptyMap())
@@ -114,10 +123,13 @@ object LibraryCache {
 
                 line.startsWith("$PREFIX_EP$FIELD") -> {
                     val rest = line.substring(PREFIX_EP.length + 1)
-                    val show = decode(rest.substringBefore(FIELD)).takeIf { it.isNotBlank() } ?: continue
-                    val afterShow = rest.substringAfter(FIELD, "")
+                    // 顺序：库 | 剧 | byContent | 集名
+                    val lib = decode(rest.substringBefore(FIELD)).takeIf { it.isNotBlank() } ?: continue
+                    val afterLib = rest.substringAfter(FIELD, "")
+                    val show = decode(afterLib.substringBefore(FIELD)).takeIf { it.isNotBlank() } ?: continue
+                    val afterShow = afterLib.substringAfter(FIELD, "")
                     val byContent = afterShow.substringBefore(FIELD) == "1"
-                    episodes[show] = Episodes(
+                    episodes[episodeKey(lib, show)] = Episodes(
                         names = splitNames(afterShow.substringAfter(FIELD, "")),
                         byContent = byContent,
                     )
@@ -200,9 +212,13 @@ object LibraryCache {
             sb.append(listOf(PREFIX_SH, encode(lib), joinNames(list)).joinToString(FIELD.toString()))
                 .append(LINE_SEP)
         }
-        for ((show, eps) in snap.episodes) {
+        for ((key, eps) in snap.episodes) {
+            val sep = key.indexOf('\u0001')
+            if (sep < 0) continue
+            val lib = key.substring(0, sep)
+            val show = key.substring(sep + 1)
             sb.append(
-                listOf(PREFIX_EP, encode(show), if (eps.byContent) "1" else "0", joinNames(eps.names))
+                listOf(PREFIX_EP, encode(lib), encode(show), if (eps.byContent) "1" else "0", joinNames(eps.names))
                     .joinToString(FIELD.toString())
             ).append(LINE_SEP)
         }
@@ -231,17 +247,25 @@ object LibraryCache {
         val b = base(old)
         val shows = LinkedHashMap(b.shows)
         shows[lib] = list
-        // 剧列表换了以后，老剧名对应的集缓存可能已经失效，但剧名对得上的仍然有效。
-        // 这里只留还存在的剧名，避免缓存无限膨胀。
+        // 剧列表换了以后，**这个库里**被删掉的剧对应的集缓存立刻失效；
+        // 别的库的集缓存一个字都不能动 —— 否则刷新一个库会把另一个库的集全清掉。
+        val prefix = "$lib\u0001"
         val episodes = LinkedHashMap<String, Episodes>()
-        for ((show, eps) in b.episodes) if (list.contains(show)) episodes[show] = eps
+        for ((key, eps) in b.episodes) {
+            if (key.startsWith(prefix)) {
+                val show = key.substring(prefix.length)
+                if (list.contains(show)) episodes[key] = eps
+            } else {
+                episodes[key] = eps
+            }
+        }
         return Snapshot(now(), b.libraries, shows, episodes, b.channels)
     }
 
-    fun withEpisodes(old: Snapshot?, show: String, eps: List<String>, byContent: Boolean): Snapshot {
+    fun withEpisodes(old: Snapshot?, lib: String, show: String, eps: List<String>, byContent: Boolean): Snapshot {
         val b = base(old)
         val episodes = LinkedHashMap(b.episodes)
-        episodes[show] = Episodes(eps, byContent)
+        episodes[episodeKey(lib, show)] = Episodes(eps, byContent)
         return Snapshot(now(), b.libraries, b.shows, episodes, b.channels)
     }
 

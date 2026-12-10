@@ -21,8 +21,8 @@ package com.firefly.tv.media
 object TsProbe {
 
     /** 一个基本流（PMT 里的一项）。 */
-    class Track(val pid: Int, val streamType: Int) {
-        val kind: Kind = when (streamType) {
+    class Track(val pid: Int, val streamType: Int, inferredKind: Kind? = null) {
+        val kind: Kind = inferredKind ?: when (streamType) {
             0x01, 0x02 -> Kind.VIDEO_MPEG2
             0x1B -> Kind.VIDEO_H264
             0x24 -> Kind.VIDEO_HEVC
@@ -171,10 +171,44 @@ object TsProbe {
             val streamType = data[i].toInt() and 0xFF
             val pid = ((data[i + 1].toInt() and 0x1F) shl 8) or (data[i + 2].toInt() and 0xFF)
             val esInfoLength = ((data[i + 3].toInt() and 0x0F) shl 8) or (data[i + 4].toInt() and 0xFF)
-            // 0x06 是私有流，HLS 里常见 AC-3；再单独认一下描述符里的 AC-3 标识
-            out += Track(pid, streamType)
+            // 0x06 是私有流，HLS 里常见 AC-3；要再看 ES 描述符才能确定是 AC-3 还是 E-AC-3。
+            val inferred = if (streamType == 0x06) {
+                privateStreamKind(data, i + 5, minOf(i + 5 + esInfoLength, end))
+            } else {
+                null
+            }
+            out += Track(pid, streamType, inferred)
             i += 5 + esInfoLength
         }
         return out
+    }
+
+    /**
+     * 查看私有流（stream_type 0x06）的 ES 描述符：
+     *  - DVB AC-3 描述符 tag 0x6A → AC-3
+     *  - DVB E-AC-3 描述符 tag 0x7A → E-AC-3
+     *  - registration 描述符 tag 0x05，内容为 ASCII "AC-3" / "EAC3" / "EC-3"
+     */
+    private fun privateStreamKind(data: ByteArray, start: Int, end: Int): Kind? {
+        var i = start
+        while (i + 2 <= end && i + 2 <= data.size) {
+            val tag = data[i].toInt() and 0xFF
+            val len = data[i + 1].toInt() and 0xFF
+            val body = i + 2
+            val bodyEnd = minOf(body + len, end, data.size)
+            when (tag) {
+                0x6A -> return Kind.AUDIO_AC3
+                0x7A -> return Kind.AUDIO_EAC3
+                0x05 -> {
+                    if (bodyEnd > body) {
+                        val format = String(data, body, bodyEnd - body, Charsets.US_ASCII)
+                        if (format.contains("AC-3")) return Kind.AUDIO_AC3
+                        if (format.contains("EAC3") || format.contains("EC-3")) return Kind.AUDIO_EAC3
+                    }
+                }
+            }
+            i = body + len
+        }
+        return null
     }
 }

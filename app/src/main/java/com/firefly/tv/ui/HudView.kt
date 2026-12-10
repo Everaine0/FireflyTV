@@ -48,6 +48,12 @@ class HudView(context: Context) : FrameLayout(context) {
 
         ui.text(title, 36f)
         ui.text(subtitle, 24f)
+        title.maxWidth = ui.widthFraction(0.72f)
+        title.maxLines = 1
+        title.ellipsize = android.text.TextUtils.TruncateAt.END
+        subtitle.maxWidth = ui.widthFraction(0.72f)
+        subtitle.maxLines = 1
+        subtitle.ellipsize = android.text.TextUtils.TruncateAt.END
 
         val col = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL

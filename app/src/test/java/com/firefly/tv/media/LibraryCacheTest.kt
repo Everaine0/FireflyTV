@@ -26,7 +26,7 @@ class LibraryCacheTest {
     fun `序列化再解析能完整还原结构和顺序`() {
         var snap = LibraryCache.withLibraries(null, libs)
         snap = LibraryCache.withShows(snap, "电视剧", listOf("娘道", "大宅门", "猫和老鼠"))
-        snap = LibraryCache.withEpisodes(snap, "娘道", listOf("01.mp4", "02.mp4", "10.mp4"), byContent = false)
+        snap = LibraryCache.withEpisodes(snap, "电视剧", "娘道", listOf("01.mp4", "02.mp4", "10.mp4"), byContent = false)
         snap = LibraryCache.withChannels(
             snap,
             "IPTV",
@@ -43,7 +43,7 @@ class LibraryCacheTest {
 
         // 顺序必须保持 —— 顺序错了「下一集」就跳到别的集上去了
         assertEquals(listOf("娘道", "大宅门", "猫和老鼠"), back.showsOf("电视剧"))
-        assertEquals(listOf("01.mp4", "02.mp4", "10.mp4"), back.episodesOf("娘道"))
+        assertEquals(listOf("01.mp4", "02.mp4", "10.mp4"), back.episodesOf("电视剧", "娘道"))
         assertEquals(listOf("CCTV1", "CCTV5"), back.channels["IPTV"]!!.map { it.name })
         assertEquals("http://b/5.m3u8", back.channels["IPTV"]!![1].url)
     }
@@ -89,36 +89,36 @@ class LibraryCacheTest {
     fun `剧名里带竖线和逗号也能原样读回`() {
         var snap = LibraryCache.withLibraries(null, listOf(Library.Video("电视剧")))
         snap = LibraryCache.withShows(snap, "电视剧", listOf("名|字", "带,逗号", "还有\t制表符"))
-        snap = LibraryCache.withEpisodes(snap, "名|字", listOf("第1集|上.mp4", "第1集,下.mp4"), byContent = false)
+        snap = LibraryCache.withEpisodes(snap, "电视剧", "名|字", listOf("第1集|上.mp4", "第1集,下.mp4"), byContent = false)
 
         val back = roundTrip(snap)
 
         assertEquals(listOf("名|字", "带,逗号", "还有\t制表符"), back.showsOf("电视剧"))
-        assertEquals(listOf("第1集|上.mp4", "第1集,下.mp4"), back.episodesOf("名|字"))
+        assertEquals(listOf("第1集|上.mp4", "第1集,下.mp4"), back.episodesOf("电视剧", "名|字"))
     }
 
     @Test
     fun `按内容探出来的集列表不允许复用`() {
         // 这是「娘道 76 集后缀全不可信」那条路：探出来的结果可能不全，
         // 复用会让用户看到少了几十集的假象，所以宁可下次重新探。
-        val snap = LibraryCache.withEpisodes(null, "娘道", listOf("01.mp4"), byContent = true)
-        assertNull(snap.episodesOf("娘道"))
+        val snap = LibraryCache.withEpisodes(null, "电视剧", "娘道", listOf("01.mp4"), byContent = true)
+        assertNull(snap.episodesOf("电视剧", "娘道"))
         // 但原始数据还在，不会被丢掉
-        assertEquals(listOf("01.mp4"), snap.episodes["娘道"]!!.names)
+        assertEquals(listOf("01.mp4"), snap.episodes[LibraryCache.episodeKey("电视剧", "娘道")]!!.names)
     }
 
     @Test
     fun `换库时只保留还存在的剧的集缓存`() {
         var snap = LibraryCache.withLibraries(null, libs)
         snap = LibraryCache.withShows(snap, "电视剧", listOf("娘道", "大宅门"))
-        snap = LibraryCache.withEpisodes(snap, "娘道", listOf("01.mp4"), byContent = false)
-        snap = LibraryCache.withEpisodes(snap, "已经删掉的剧", listOf("x.mp4"), byContent = false)
+        snap = LibraryCache.withEpisodes(snap, "电视剧", "娘道", listOf("01.mp4"), byContent = false)
+        snap = LibraryCache.withEpisodes(snap, "电视剧", "已经删掉的剧", listOf("x.mp4"), byContent = false)
 
         // NAS 上「大宅门」还在、「娘道」被删了
         val after = LibraryCache.withShows(snap, "电视剧", listOf("大宅门", "新剧"))
 
-        assertNull(after.episodesOf("娘道"))
-        assertNull(after.episodesOf("已经删掉的剧"))
+        assertNull(after.episodesOf("电视剧", "娘道"))
+        assertNull(after.episodesOf("电视剧", "已经删掉的剧"))
         assertEquals(listOf("大宅门", "新剧"), after.showsOf("电视剧"))
     }
 
@@ -130,6 +130,35 @@ class LibraryCacheTest {
 
         assertEquals(listOf("娘道"), snap.showsOf("电视剧"))
         assertEquals(listOf("甲方乙方"), snap.showsOf("电影"))
+    }
+
+    @Test
+    fun `刷新一个库不会清掉另一个库的集缓存`() {
+        // 库 A 和库 B 都有自己的剧；只刷新 B 的剧列表，A 的集一个都不能少。
+        var snap = LibraryCache.withLibraries(null, listOf(Library.Video("电视剧"), Library.Video("电影")))
+        snap = LibraryCache.withShows(snap, "电视剧", listOf("娘道"))
+        snap = LibraryCache.withShows(snap, "电影", listOf("甲方乙方"))
+        snap = LibraryCache.withEpisodes(snap, "电视剧", "娘道", listOf("01.mp4"), byContent = false)
+        snap = LibraryCache.withEpisodes(snap, "电影", "甲方乙方", listOf("甲方乙方.mp4"), byContent = false)
+
+        val after = LibraryCache.withShows(snap, "电影", listOf("甲方乙方", "大腕"))
+
+        assertEquals(listOf("01.mp4"), after.episodesOf("电视剧", "娘道"))
+        assertEquals(listOf("甲方乙方.mp4"), after.episodesOf("电影", "甲方乙方"))
+    }
+
+    @Test
+    fun `两个库有同名剧时集列表不会串`() {
+        var snap = LibraryCache.withLibraries(null, listOf(Library.Video("电视剧"), Library.Video("戏曲")))
+        snap = LibraryCache.withShows(snap, "电视剧", listOf("西游记"))
+        snap = LibraryCache.withShows(snap, "戏曲", listOf("西游记"))
+        snap = LibraryCache.withEpisodes(snap, "电视剧", "西游记", listOf("电视剧版01.mp4"), byContent = false)
+        snap = LibraryCache.withEpisodes(snap, "戏曲", "西游记", listOf("戏曲版01.mp4"), byContent = false)
+
+        val back = roundTrip(snap)
+
+        assertEquals(listOf("电视剧版01.mp4"), back.episodesOf("电视剧", "西游记"))
+        assertEquals(listOf("戏曲版01.mp4"), back.episodesOf("戏曲", "西游记"))
     }
 
     @Test

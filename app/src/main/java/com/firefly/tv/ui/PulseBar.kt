@@ -3,6 +3,7 @@ package com.firefly.tv.ui
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.LinearGradient
+import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.RectF
 import android.graphics.Shader
@@ -24,24 +25,50 @@ class PulseBar(context: Context) : View(context) {
         }
 
     private val track = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = TRACK }
-    private val segment = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val segment = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xFFFFD54F.toInt() }
+
+    private val trackRect = RectF()
+    private val segRect = RectF()
+    private val shaderMatrix = Matrix()
+    private var segShader: LinearGradient? = null
+    private var segWidth = 0f
+
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        segWidth = w * 0.28f
+        segShader = if (segWidth > 0f) {
+            LinearGradient(
+                0f, 0f, segWidth, 0f,
+                intArrayOf(0x00FFD54F, 0xFFFFD54F.toInt(), 0xFFFFD54F.toInt(), 0x00FFD54F),
+                floatArrayOf(0f, 0.25f, 0.75f, 1f),
+                Shader.TileMode.CLAMP,
+            )
+        } else {
+            null
+        }
+    }
 
     override fun onDraw(canvas: Canvas) {
         val w = width.toFloat()
         val h = height.toFloat()
         if (w <= 0f || h <= 0f) return
         val r = h / 2f
-        canvas.drawRoundRect(RectF(0f, 0f, w, h), r, r, track)
+        trackRect.set(0f, 0f, w, h)
+        canvas.drawRoundRect(trackRect, r, r, track)
 
-        val segW = w * 0.28f
-        val x = (w - segW) * phase.coerceIn(0f, 1f)
-        segment.shader = LinearGradient(
-            x, 0f, x + segW, 0f,
-            intArrayOf(0x00FFD54F, 0xFFFFD54F.toInt(), 0xFFFFD54F.toInt(), 0x00FFD54F),
-            floatArrayOf(0f, 0.25f, 0.75f, 1f),
-            Shader.TileMode.CLAMP,
-        )
-        canvas.drawRoundRect(RectF(x, 0f, x + segW, h), r, r, segment)
+        if (segWidth <= 0f) return
+        val x = (w - segWidth) * phase.coerceIn(0f, 1f)
+        val shader = segShader
+        if (shader == null) {
+            segment.shader = null
+        } else {
+            // 同一个 shader 跟着色块平移，不再每帧 new LinearGradient
+            shaderMatrix.setTranslate(x, 0f)
+            shader.setLocalMatrix(shaderMatrix)
+            segment.shader = shader
+        }
+        segRect.set(x, 0f, x + segWidth, h)
+        canvas.drawRoundRect(segRect, r, r, segment)
     }
 
     private companion object {

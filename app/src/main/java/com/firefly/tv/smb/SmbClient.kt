@@ -20,9 +20,10 @@ import java.util.concurrent.TimeUnit
 
 /**
  * SMB2/3 访问层。目标设备只有 1–2 条连接、2GB RAM，所以：
- *  - 一个实例持有一条 connection / session / share
+ *  - 一个实例持有一条 connection / session / share（底层 SMBClient 全进程共享）
  *  - 列目录只列一层，绝不递归
- *  - 所有调用由 [SmbStore] 串行化
+ *  - 元数据/扫描路径由 [SmbStore] 串行化；播放路径 [com.firefly.tv.player.SmbRandomAccessSource]
+ *    自己拥有一条实例，绝不和扫描共用一个句柄
  *
  * 配置通过构造参数注入（不是全局单例），这样配置页可以拿用户刚填的值先试连，不影响现行配置。
  */
@@ -38,28 +39,7 @@ class SmbClient(private val cfg: Config.Smb) {
         }
     }
 
-    /**
-     * ## ⚠️ 关于 `withSoTimeout`：**故意不设**（保持 smbj 默认的 0 = 不超时）
-     *
-     * 曾经设成 30 秒，理由是"别让一次读永远挂着"。但核对 smbj 0.15.0 的实现后确认
-     * 它有反作用：socket 读超时会抛 `SocketTimeoutException`，而 `PacketReader` 把它
-     * 当成**致命传输错误**处理（`TransportException` → `Connection.handleError` →
-     * `close()`），也就是**把整条连接关掉**。
-     *
-     * 后果很具体：用户暂停一下、或者停在故障页/诊断页超过 30 秒（SMB 侧没有任何包），
-     * 连接就被 smbj 自己关掉 —— 而播放器手里那个已经打开的 `File` 句柄跟着失效。
-     * 这正好是「看一会儿突然说这个视频无法播放」的一类成因。
-     *
-     * 真正需要"别永远挂着"的是**每一次请求**，那由 `withTimeout(20s)` 保证
-     * （smbj 对每个请求都做 `Futures.get(fut, timeout)`）。
-     */
-    private val client = SMBClient(
-        SmbConfig.builder()
-            .withTimeout(20, TimeUnit.SECONDS)
-            // 老 NAS 可能只会 SMB1/2，允许降级协商
-            .withMultiProtocolNegotiate(true)
-            .build()
-    )
+    private val client = sharedClientInstance()
 
     private val s = cfg.normalized()
 
@@ -200,6 +180,51 @@ class SmbClient(private val cfg: Config.Smb) {
     }
 
     companion object {
+        private val CLIENT_LOCK = Any()
+
+        @Volatile
+        private var sharedClient: SMBClient? = null
+
+        /**
+         * ## ⚠️ 关于 `withSoTimeout`：**故意不设**（保持 smbj 默认的 0 = 不超时）
+         *
+         * 曾经设成 30 秒，理由是"别让一次读永远挂着"。但核对 smbj 0.15.0 的实现后确认
+         * 它有反作用：socket 读超时会抛 `SocketTimeoutException`，而 `PacketReader` 把它
+         * 当成**致命传输错误**处理（`TransportException` → `Connection.handleError` →
+         * `close()`），也就是**把整条连接关掉**。
+         *
+         * 后果很具体：用户暂停一下、或者停在故障页/诊断页超过 30 秒（SMB 侧没有任何包），
+         * 连接就被 smbj 自己关掉 —— 而播放器手里那个已经打开的 `File` 句柄跟着失效。
+         * 这正好是「看一会儿突然说这个视频无法播放」的一类成因。
+         *
+         * 真正需要"别永远挂着"的是**每一次请求**，那由 `withTimeout(20s)` 保证
+         * （smbj 对每个请求都做 `Futures.get(fut, timeout)`）。
+         *
+         * 这个 SMBClient 是**全进程共享**的：每个 [SmbClient] 只是它上面的一条
+         * connection/session/share。最后关闭它的是 [SmbStore.shutdown]。
+         */
+        private fun sharedClientInstance(): SMBClient {
+            sharedClient?.let { return it }
+            synchronized(CLIENT_LOCK) {
+                sharedClient?.let { return it }
+                return SMBClient(
+                    SmbConfig.builder()
+                        .withTimeout(20, TimeUnit.SECONDS)
+                        // 老 NAS 可能只会 SMB1/2，允许降级协商
+                        .withMultiProtocolNegotiate(true)
+                        .build()
+                ).also { sharedClient = it }
+            }
+        }
+
+        /** 只在 [SmbStore.shutdown] / 测试收尾时调用，普通连接关闭不要动它。 */
+        fun closeSharedClient() {
+            synchronized(CLIENT_LOCK) {
+                runCatching { sharedClient?.close() }
+                sharedClient = null
+            }
+        }
+
         /** 把底层异常翻译成老人看得懂的中文，不出现技术术语（DESIGN §8）。 */
         fun describe(t: Throwable): String {
             val m = (t.message ?: "").lowercase()
@@ -229,8 +254,11 @@ class SmbClient(private val cfg: Config.Smb) {
 class SmbUnavailable(message: String, cause: Throwable? = null) : Exception(message, cause)
 
 /**
- * 全进程唯一的 SMB 访问点：一条连接，全部操作串行。
- * ijkplayer 的读线程、扫描线程、配置页测试线程都共用它，避免连接数超限。
+ * 元数据/扫描/配置页试连的 SMB 访问点：一条连接，所有调用串行。
+ *
+ * 播放不走这里 —— [com.firefly.tv.player.SmbRandomAccessSource] 自己持有一条
+ * [SmbClient]（底层 SMBClient 仍是共享的），所以后台扫描失败或重连永远不会
+ * 把正在播放的文件句柄一起关掉。
  */
 object SmbStore {
 
@@ -274,10 +302,14 @@ object SmbStore {
         try {
             return block(live)
         } catch (t: Throwable) {
-            // 会话可能是坏的，下次调用重建
-            runCatching { live.close() }
-            client = null
-            current = null
+            // 只有「会话真的没了」才丢掉重连。路径不存在、文件列不出来这类
+            // 预期内的 SMB 错误必须保留这条连接 —— 否则后台扫描一次失败就会
+            // 把正在播放的视频连接一起废掉。
+            if (isSessionGone(t)) {
+                runCatching { live.close() }
+                client = null
+                current = null
+            }
             throw t
         }
     }
@@ -308,7 +340,7 @@ object SmbStore {
      *  - `SMBApiException` 看 `status`（`getStatus()`），命中"会话/文件已失效"那一族才算；
      *  - 原来的消息匹配留作兜底（有些异常类型拿不到，只有消息）。
      */
-    private fun isSessionGone(t: Throwable): Boolean {
+    internal fun isSessionGone(t: Throwable): Boolean {
         var e: Throwable? = t
         var depth = 0
         while (e != null && depth++ < 8) {
@@ -365,5 +397,13 @@ object SmbStore {
         runCatching { client?.close() }
         client = null
         current = null
+    }
+
+    /** 进程退出 / 测试收尾：连同共享的 SMBClient 一起释放。 */
+    fun shutdown() = synchronized(lock) {
+        runCatching { client?.close() }
+        client = null
+        current = null
+        SmbClient.closeSharedClient()
     }
 }
