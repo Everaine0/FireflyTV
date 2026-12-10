@@ -1166,9 +1166,8 @@ MainActivity（薄壳）
 - 配置页 JS 修复：`btnText` 不被破坏、密码不 trim、64KB 请求上限、按字节读取 body、
   并发保存串行化、保存后清缓存；去掉 TTS/语音措辞。
 
-### 验证
+### 验证（v2.0.0）
 
-- 当前工作树：**322 项单元测试，0 失败**。
+- 全量单测：**338 项单元测试（31 个测试类），0 失败**（含重构后审查补齐的 API 22 反射、软解降级守卫、按键透传与节气收敛精度单测）。
 - `testDebugUnitTest`、`assembleDebug`、`assembleDebugAndroidTest`、`assembleRelease`（R8）均通过。
-- 真机/模拟器未执行本轮插桩测试；UI 观感、音量键透传、配置维护重入、Surface 重挂
-  仍需在目标电视上做最终确认。
+- 2.0.0-rc2 已在目标长虹电视上完成主流程实测确认，并移除 `CATEGORY_HOME` 主屏抢占（保留标准 `BOOT_COMPLETED` 自启）后正式发布 `v2.0.0`（`versionCode 13`）。

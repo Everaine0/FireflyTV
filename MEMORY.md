@@ -2,9 +2,9 @@
 
 ## State
 
-- Completed full architecture overhaul + post-review P0/P1 fixes (UI `detachFromParent` rebuild fix, API 22 `parameterTypes.isEmpty()` fix, `IjkPlaybackEngine` Actor FIFO `attach`/`setMuted`/native codec callback/gen-guarded `onLiveRetry`/`canFallbackToSoftware` guard/isolated `release()`, `PlaybackController` live `armStallWatchdog` + `destroyed` & config guards + `KEYCODE_MUTE`, `MediaRepository` `dead` flag + `SmbStore.drop()`, `ConfigServer` cancel guard, `Lunar` bisection sign).
-- Built Release test APK at `versionCode = 12` / `versionName = "2.0.0-rc2"` (no git tag yet): `build/apk/app-release.apk` & `firefly-apk/firefly-tv-2.0.0-rc2.apk` (31 suites / 338 unit tests green).
-- Unverified on real Changhong 43Q3T TV / real NAS: runtime playback, display-mode `ui.refresh()` rebuild, Surface re-attach after Diag→Config maintenance re-entry, LIVE boot mute/unmute & live stall recovery, volume/mute passthrough, multi-season playback, and instrumentation tests. (`CATEGORY_HOME` launcher filter removed to avoid trapping users out of system settings/other apps.)
+- Released `v2.0.0` (`versionCode = 13` / `versionName = "2.0.0"`) after Changhong TV verification of `2.0.0-rc2`: `firefly-apk/firefly-tv-2.0.0.apk` (`24,778,976 B`, SHA-256 `2e9a123731bfd16a6f6a19e29f6e11fc83fbd8e4399c6a2d3a4bf50d133436ba`, 31 suites / 338 unit tests green).
+- Rollback: `adb install -d firefly-apk/firefly-tv-1.2.1.apk` (or uninstall & install `FireflyTV-v1.2.1.apk`, which clears prefs/history).
+- Remaining unverified: instrumentation tests on real NAS (compiled only).
 
 ## Notes & gotchas
 
