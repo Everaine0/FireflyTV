@@ -124,7 +124,7 @@ object Navigator {
     }
 
     /**
-     * 重复"打开"同一个实例时，要不要重新走一遍 `MainActivity.startPlayback`。
+     * 重复"打开"同一个实例时，要不要重新走一遍 `PlaybackController.startPlayback`。
      *
      * 背景：Activity 是 `singleTask`，所以再次点图标 / 被开机广播拉起时走的是
      * `onNewIntent`，**不会**重建 Activity。而 `onNewIntent` 原来是个空操作 ——

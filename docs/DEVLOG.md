@@ -30,6 +30,7 @@
 - [方向键防抖调大（1.2.1）](#方向键防抖调大121)
 - [剧终页（1.2.0）](#剧终页120)
 - [视图层级与开机页恢复](#视图层级与开机页恢复)
+- [架构重做与全面审查修复](#架构重做与全面审查修复)
 - [修复清单](#修复清单按子系统)
 - [实测记录](#实测记录)
 
@@ -1101,3 +1102,73 @@ NAS 硬盘刚被唤醒时一次超时会让三个任务**几乎同时**失败。
 
 4K H.265 能不能看，取决于目标设备自己的硬解能力 —— 模拟器只有软件解码器，这一条测不出来。
 在电视上看诊断页的「解码」行即可确认（`CodecCapabilityProbeTest` 会把设备声明的能力全部打印出来）。
+
+## 架构重做与全面审查修复
+
+这一轮不是再修某一个播放故障，而是把长期堆在 `MainActivity` 里的状态机、IO、看门狗和
+边界逻辑拆开重建；目标只有一个：**老人日常按键不变，但内部不再有跨线程抢状态和死路径**。
+
+### SMB 层
+
+- 共享一个进程级 `SMBClient`，但拆成两条独立连接：元数据/扫描/配置试连一条，
+  `SmbRandomAccessSource` 独占另一条。后台扫描失败不会关掉播放中的文件句柄。
+- `SmbClient.close()` 只关 share/session/connection；`SmbStore.shutdown()` 才关共享 client。
+- `SmbStore.run` 只在 `isSessionGone` 时销毁缓存连接；`OBJECT_NAME_NOT_FOUND` 等预期错误不再重连。
+- 新增 `SmbRandomAccessSource` 自愈一次；`SmbStore.drop()` 不再被普通扫描失败滥用。
+
+### 播放器与错误策略
+
+- `IjkPlaybackEngine` 变成 `firefly-engine` 单线程 Actor：起播、释放、看门狗、重连全部串行；
+  删除 `firefly-decode` 工作线程和 MainLooper 上的播放看门狗。
+- 引入 `playGen`：旧播放器排在 MainLooper/引擎队列里的迟到回调对不上代次直接丢弃。
+- 新增纯函数 `PlaybackErrorPolicy`：直播错误先重连、绝不拉黑硬解；只有真的选中 MediaCodec
+  之后的非 I/O 错误才退软解；I/O/超时只提示重试。单元测试钉住顺序。
+- `release()` 保留引擎线程复用；`shutdown()` 永久退出；`setMuted()` 支持开机页静音直播。
+- 关闭字幕（`subtitle=0`）；保留硬解选项、DNS 关闭、RTSP `stimeout`/TCP、HTTP/UDP 超时、
+  `probesize >= 16MB`、硬解看门狗/`DecodeStartup`/`MediaCodecChoice`/`vdec_type` 真值。
+
+### MainActivity 四层拆分
+
+```
+MainActivity（薄壳）
+  ├─ PlaybackController   导航、观看记录、天气、配置服务、诊断页、看门狗
+  ├─ ScreenHost           SurfaceView + 全部覆盖页，固定 z-order
+  ├─ MediaRepository      firefly-io：扫描、缓存、天气、音频探测
+  └─ IjkPlaybackEngine    firefly-engine：单线程 Actor
+```
+
+- `MediaRepository` 统一 IO 线程；`LibraryCache` 升到 `FF2`，集列表按 `(库, 剧)` 存；
+  缓存正文迁到 `filesDir/library_cache.txt`，SharedPreferences 只留 key/epoch，
+  避免 5 秒一次的观看记录连带重写整份目录缓存。
+- 所有延迟任务改为命名字段，由 `sessionGen` 代次管理；配置页重入、换库、剧终重播
+  都能立即撤掉旧任务。
+- 观看记录仍在 `onCreate` **同步**读入；`Spot` 只在真正交给播放器时认领；
+  剧终页出现时立刻把该剧记录归零，倒计时期间关电视也不会卡在最后一集结尾。
+- 单调时钟迁移：超时/防抖/看门狗/倒计时/HUD/启动宽限/`onNewIntent` 节流全部
+  `SystemClock.elapsedRealtime()`；`System.currentTimeMillis()` 只用于落盘记录、天气缓存和日期。
+- 音量键在 `handleKey` 第一步就 `return false`，开机页/配置页/诊断页都不拦截。
+- 配置页：双击设置/信息进入诊断页，诊断页再双击进入维护配置；维护配置页再双击取消返回。
+  配置保存后清目录缓存、清天气缓存、重新进开机页并起播。离线时每秒等 IP。
+- 开机页直播只静音不暂停；点播暂停，READY 恢复；FAULT/TIMEOUT 强制解除静音。
+- `dirtyStopPlayback` 不再 detach SurfaceView；配置页关闭后用 `ensureSurfaceAttached()`
+  重新挂 Surface，起播前不再可能拿到 null surface。
+- 空库/空剧故障 60 秒低频自愈；删除旧的 `livenessWatchdog` / `recoverFromDeadPlayer` 死代码。
+
+### UI、媒体库与日历
+
+- 删除 TTS（`TtsSpeaker`、语音播报辅助函数、相关文案）；OK 浮层只显示文字。
+- 字幕彻底关闭；`Scanner.displayName` 去掉视频扩展名；多季剧集保留季目录路径。
+- 开机页/换库页/浮层/诊断页/HUD/配置页的 `ui.refresh()` 重建路径补齐字号与布局；
+  `minimumWidth` 改到真正的 View 上；标题/长文本统一限宽、截断。
+- 遥控器/进度条/剧终页/光晕的绘制对象预分配，渐变在 `onSizeChanged` 缓存。
+- 农历节气改为一年一次线性计算并按年缓存；新增除夕（29/30 天的腊月最后一天）。
+- `LibraryCache` 刷新只清理本库的旧集，不再误删其他库；`FF2` 版本自动作废旧缓存。
+- 配置页 JS 修复：`btnText` 不被破坏、密码不 trim、64KB 请求上限、按字节读取 body、
+  并发保存串行化、保存后清缓存；去掉 TTS/语音措辞。
+
+### 验证
+
+- 当前工作树：**322 项单元测试，0 失败**。
+- `testDebugUnitTest`、`assembleDebug`、`assembleDebugAndroidTest`、`assembleRelease`（R8）均通过。
+- 真机/模拟器未执行本轮插桩测试；UI 观感、音量键透传、配置维护重入、Surface 重挂
+  仍需在目标电视上做最终确认。

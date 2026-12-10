@@ -2,7 +2,6 @@
 <resources>
     <color name="bg">#FF000000</color>
     <color name="fg">#FFFFFFFF</color>
-    <color name="fg_dim">#B3FFFFFF</color>
     <color name="accent">#FFFFCC66</color>
     <color name="ic_launcher_background">#FF101010</color>
 </resources>

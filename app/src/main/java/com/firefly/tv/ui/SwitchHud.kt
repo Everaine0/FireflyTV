@@ -69,7 +69,7 @@ class SwitchHud(private val briefMs: Long = BRIEF_MS) {
      *
      * 所以现在给一个**很宽但有限**的期限：[LOADING_MS]。真慢到这个数还在等，
      * 说明不是"慢"而是出事了，让提示自己退场，把屏幕交给故障页或启动看门狗
-     * （`MainActivity.startupWatchdog` 会在更早的时候接手并自动重启）。
+     * （`PlaybackController.startupWatchdog` 会在更早的时候接手并自动重启）。
      */
     fun onLibrarySwitch(libName: String, now: Long) =
         onLoading(libName, SUBTITLE_LOADING, now)
@@ -143,7 +143,7 @@ class SwitchHud(private val briefMs: Long = BRIEF_MS) {
          *
          * 取 60 秒：正常切库/开机是几百毫秒到几秒，SMB 慢的时候十几秒也见过；
          * 60 秒还在等就一定是出事了（而不是慢），该让位给故障页。
-         * 还有一层保险在 `MainActivity.startupWatchdog`（40 秒，会真的自动重启），
+         * 还有一层保险在 `PlaybackController.startupWatchdog`（40 秒，会真的自动重启），
          * 所以正常情况下用户不会看到提示挂满 60 秒。
          */
         const val LOADING_MS = 60_000L

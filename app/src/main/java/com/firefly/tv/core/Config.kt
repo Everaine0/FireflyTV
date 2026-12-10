@@ -2,6 +2,7 @@ package com.firefly.tv.core
 
 import android.content.Context
 import android.content.SharedPreferences
+import java.io.File
 
 /**
  * 全部配置与续播状态都存 SharedPreferences（避开 Room/DataStore 的兼容风险）。
@@ -178,6 +179,10 @@ object Config {
     // 缓存归属：换了 NAS / 共享 / 根目录 / 账号，旧缓存一律作废（否则会拿 A 的剧名去 B 上找）。
     // 这里不存密码本身，只存它的哈希，够用来判断「是不是同一套凭据」。
     // epoch 在配置页保存成功时 +1，用来强制丢弃（用户换过 NAS 内容时也会走这条路）。
+    //
+    // ⚠️ 目录缓存**不放 SharedPreferences**：它可能几十 KB，而观看记录每 5 秒写一次。
+    // 两者挤在 firefly.xml 里时，一次进度写入会连带重写整份 NAS 目录缓存。
+    // 现在只把「这份缓存属于哪套配置」的 key 留在 prefs，正文落到 filesDir 的独立文件。
 
     fun cacheKey(ctx: Context): String {
         val s = smb(ctx).normalized()
@@ -190,21 +195,48 @@ object Config {
         val p = sp(ctx)
         p.edit()
             .putInt(KEY_CACHE_EPOCH, p.getInt(KEY_CACHE_EPOCH, 0) + 1)
+            // 旧版把正文存在这里，升级后要清掉，否则 firefly.xml 永远背着一份死数据
             .remove(KEY_CACHE)
             .apply()
+        runCatching { cacheFile(ctx).delete() }
+        runCatching { cacheTmpFile(ctx).delete() }
     }
 
     /** 读缓存。key 不匹配（换了 NAS）就当没有。 */
     fun loadCache(ctx: Context): String? {
         val p = sp(ctx)
         if (p.getString(KEY_CACHE_KEY, null) != cacheKey(ctx)) return null
-        return p.getString(KEY_CACHE, null)
+        val file = cacheFile(ctx)
+        return try {
+            if (file.exists()) file.readText(Charsets.UTF_8) else null
+        } catch (_: Throwable) {
+            null
+        }
     }
 
     fun saveCache(ctx: Context, text: String) {
+        val file = cacheFile(ctx)
+        val tmp = cacheTmpFile(ctx)
+        try {
+            tmp.writeText(text, Charsets.UTF_8)
+            if (!tmp.renameTo(file)) {
+                // 个别文件系统不允许覆盖已存在的目标：先删再重命名，至少不会写出半截文件
+                runCatching { file.delete() }
+                tmp.renameTo(file)
+            }
+        } catch (_: Throwable) {
+            // 缓存写不进去不是致命错误：下次开机重新扫一遍即可
+            runCatching { tmp.delete() }
+        }
         sp(ctx).edit()
             .putString(KEY_CACHE_KEY, cacheKey(ctx))
-            .putString(KEY_CACHE, text)
+            .remove(KEY_CACHE)
             .apply()
     }
+
+    private fun cacheFile(ctx: Context): File =
+        File(ctx.applicationContext.filesDir, "library_cache.txt")
+
+    private fun cacheTmpFile(ctx: Context): File =
+        File(ctx.applicationContext.filesDir, "library_cache.tmp")
 }

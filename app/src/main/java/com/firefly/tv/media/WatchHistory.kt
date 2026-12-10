@@ -15,7 +15,7 @@ package com.firefly.tv.media
  *
  * ## 关于「老人直接关电视」
  *
- * 记录是**周期性写盘**的（见 `MainActivity.positionTick`，5 秒一次），
+ * 记录是**周期性写盘**的（见 `PlaybackController.positionTick`，5 秒一次），
  * 不是只在退出时写。所以拔电源最多丢 5 秒，符合「10 秒左右偏差」的要求。
  * 另外直播**不记时长**（`currentPosition` 对直播是从开播算起的假进度，
  * 拿它去 seek 会让音画长时间不同步）—— 直播只记频道号。
@@ -30,7 +30,7 @@ package com.firefly.tv.media
  *     0 是「不知道」，不是「片头」，写下去就等于把好记录抹掉。
  *  2. **只认「真的在播的那一集」**。界面上的「选中的剧」和「正在播的那一集」不是
  *     一回事：换剧时新剧的集列表要异步去 NAS 列，那几秒里选中项已经变了、播放器
- *     还在放上一部剧。身份由界面层显式给出（`MainActivity.Spot`），这里不猜。
+ *     还在放上一部剧。身份由界面层显式给出（`PlaybackController.Spot`），这里不猜。
  *
  * ## 文本格式
  *
@@ -180,7 +180,7 @@ object WatchHistory {
     /**
      * 自动连播到第 [epIndex] 集时该从哪儿起播（拿不到就用 0）。
      *
-     * ⚠️ 传 0 的后果不是"从头看"那么轻：`MainActivity.playEpisode(startMs)` 一进去
+     * ⚠️ 传 0 的后果不是"从头看"那么轻：`PlaybackController.playEpisode(startMs)` 一进去
      * 就按这个值**写一条记录**，所以自动连播时传 0 会把下一集已经存下的续播点
      * **直接覆盖掉** —— 用户第二天打开就从那一集开头重看。
      *

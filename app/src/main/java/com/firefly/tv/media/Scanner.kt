@@ -102,7 +102,7 @@ object Scanner {
      *
      * 更糟的是那一轮的 `libraries = []` 还会被写进落盘缓存，而 `Snapshot.isEmpty`
      * 只看"库/剧/集是不是全空"，旧剧集列表还在 → 缓存看着仍然"有内容"，
-     * 下次开机直接走缓存路径得到空库表（见 `MainActivity.restoreSpot` 的空表防护）。
+     * 下次开机直接走缓存路径得到空库表（见 `PlaybackController.restoreSpot` 的空表防护）。
      *
      * 所以让异常**照原样冒出去**：`libraries()` 那一层会把整轮扫描判为失败，
      * 于是走的是「保留缓存 + 报故障并每 10 秒重试」，而不是"你的 NAS 是空的"。
@@ -206,7 +206,9 @@ object Scanner {
             val inSeason = SmbStore.with(cfg) { it.list("$base/$season") }
             val vids = inSeason.asSequence()
                 .filter { !it.isDir && MediaExt.isVideo(it.name) }
-                .map { it.name }
+                // 集名必须带季目录：episodePath() 会拼成 库/剧/季/集名，
+                // 少了这一层就会去 库/剧/集名 找文件，多季的剧整季都打不开。
+                .map { "$season/${it.name}" }
                 .sortedWith(NaturalOrder)
                 .take(MAX_ENTRIES)
                 .toList()
@@ -227,6 +229,13 @@ object Scanner {
         if (isLooseShow(show, episode)) "${lib.name}/$show" else "${lib.name}/$show/$episode"
 
     /**
+     * 给老人看的名字：视频文件去掉最后一段后缀（`霸王别姬.mp4` → `霸王别姬`）。
+     * 文件夹名、直播源等非视频名原样返回。
+     */
+    fun displayName(name: String): String =
+        if (MediaExt.isVideo(name)) name.substringBeforeLast('.') else name
+
+    /**
      * 这部剧是「散装文件」还是文件夹。
      *
      * 判据是「集名 == 剧名」—— 只有散装那一档会这样（见 [episodesDetailed]）；
@@ -243,8 +252,8 @@ object Scanner {
      * 实测「娘道」76 集后缀是 .mp4、内容却是 MPEG-TS，所以这条路必须留。
      * 但它是最慢的一条路（每个文件一次 SMB 往返），所以：
      *  - 只在后缀全军覆没时才走；
-     *  - 用线程池去探（smbj 的调用本身由 [SmbStore] 串行化，开并发只是让
-     *    多次往返有重叠的机会）。
+     *  - **顺序探测**：[SmbStore] 本来就把所有 SMB 调用串行化了，再开线程池
+     *    只会让多个线程抢同一把锁、白占内存，所以这里直接按顺序走。
      *
      * ## ⚠️ 必须有总时限
      *
@@ -254,7 +263,7 @@ object Scanner {
      * 而 `runCatching` 只能接住异常，接不住"永远不返回"。
      *
      * 所以这里给整轮探测一个总预算 [PROBE_BUDGET_MS]：
-     *  - 每个 future 用 `get(剩余时间)` 等，超时就不等了、也不再提交新的；
+     *  - 每探一个文件前用单调时钟（[System.nanoTime]）算剩余预算；
      *  - 超预算后**返回已经探到的结果**（宁可少几集，也不要卡住界面），
      *    并在日志里留一行，便于事后判断"是不是因为超时少列了内容"。
      *  - 注意这里**不能**把"没探到"当成"不是视频"写进缓存 ——
@@ -263,44 +272,25 @@ object Scanner {
     private fun probeNamesByContent(cfg: Config.Smb, dir: String, names: List<String>): List<String> {
         if (names.isEmpty()) return emptyList()
         val candidates = names.take(PROBE_LIMIT)
-        val pool = java.util.concurrent.Executors.newFixedThreadPool(PROBE_THREADS) { r ->
-            Thread(r, "firefly-probe").apply { isDaemon = true }
+        val startedAtMs = System.nanoTime() / 1_000_000L
+        val found = ArrayList<String>(candidates.size)
+        var timedOut = 0
+        for ((index, name) in candidates.withIndex()) {
+            val left = probeBudgetLeftMs(startedAtMs, System.nanoTime() / 1_000_000L)
+            if (left <= 0) {
+                timedOut = candidates.size - index
+                break
+            }
+            if (isVideoByContent(cfg, "$dir/$name")) found += name
         }
-        val startedAt = System.currentTimeMillis()
-        return try {
-            val futures = candidates.map { name ->
-                pool.submit(java.util.concurrent.Callable { name to isVideoByContent(cfg, "$dir/$name") })
-            }
-            val found = ArrayList<String>(futures.size)
-            var timedOut = 0
-            for (f in futures) {
-                val left = probeBudgetLeftMs(startedAt, System.currentTimeMillis())
-                if (left <= 0) {
-                    timedOut++
-                    continue
-                }
-                val hit = try {
-                    f.get(left, java.util.concurrent.TimeUnit.MILLISECONDS)
-                } catch (_: java.util.concurrent.TimeoutException) {
-                    f.cancel(true)
-                    timedOut++
-                    continue
-                } catch (_: Throwable) {
-                    continue
-                }
-                if (hit.second) found += hit.first
-            }
-            if (timedOut > 0) {
-                android.util.Log.w(
-                    "FireflyScan",
-                    "按内容探测超预算（${PROBE_BUDGET_MS}ms）：$dir 有 $timedOut/${futures.size} 个没探完，" +
-                        "已探到 ${found.size} 个。列表可能少了内容，下次扫描会重探",
-                )
-            }
-            found.sortedWith(NaturalOrder).take(MAX_ENTRIES)
-        } finally {
-            pool.shutdownNow()
+        if (timedOut > 0) {
+            android.util.Log.w(
+                "FireflyScan",
+                "按内容探测超预算（${PROBE_BUDGET_MS}ms）：$dir 有 $timedOut/${candidates.size} 个没探完，" +
+                    "已探到 ${found.size} 个。列表可能少了内容，下次扫描会重探",
+            )
         }
+        return found.sortedWith(NaturalOrder).take(MAX_ENTRIES)
     }
 
     private fun isVideoByContent(cfg: Config.Smb, relativePath: String): Boolean = try {
@@ -328,9 +318,6 @@ object Scanner {
      */
     fun probeBudgetLeftMs(startedAtMs: Long, nowMs: Long, budgetMs: Long = PROBE_BUDGET_MS): Long =
         budgetMs - (nowMs - startedAtMs)
-
-    /** 并发探测的线程数。电视只有 1–2 条 SMB 连接，再多也没用。 */
-    private const val PROBE_THREADS = 4
 
     /**
      * 按内容探测的上限。原来的 32 太小 —— 「娘道」有 76 集、猫和老鼠 157 集，

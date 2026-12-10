@@ -106,7 +106,7 @@ android {
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_1_8
         targetCompatibility = JavaVersion.VERSION_1_8
-        // smbj / bcprov / android.icu.ChineseCalendar 在 API 21 上都依赖脱糖
+        // smbj / bcprov 在 API 21 上都依赖脱糖
         isCoreLibraryDesugaringEnabled = true
     }
 
@@ -145,7 +145,6 @@ dependencies {
 
     implementation("androidx.core:core-ktx:1.12.0")
     implementation("androidx.appcompat:appcompat:1.6.1")
-    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.7.3")
 
     // 播放内核：ijkplayer（本地 AAR）
     implementation(fileTree(mapOf("dir" to "libs", "include" to listOf("*.aar", "*.jar"))))

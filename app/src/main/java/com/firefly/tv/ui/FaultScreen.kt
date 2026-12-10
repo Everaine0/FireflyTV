@@ -13,7 +13,7 @@ import android.widget.TextView
 
 /**
  * 故障页（DESIGN §8）：全屏大字纯中文，不出现技术术语。
- * 重试由 MainActivity 的 Handler 每 10 秒触发一次；**销毁时必须清掉回调**，
+ * 重试由 PlaybackController 的 Handler 每 10 秒触发一次；**销毁时必须清掉回调**，
  * 否则就是文档点名的最典型泄漏点。
  *
  * 尺寸走 [Ui]：4K 电视上按 dp 写会缩成一小块，老人根本看不清「出了什么事」。

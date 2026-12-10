@@ -4,6 +4,7 @@ import java.util.Calendar
 import java.util.Date
 import java.util.GregorianCalendar
 import java.util.TimeZone
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.floor
 import kotlin.math.sin
 
@@ -37,7 +38,7 @@ object Lunar {
 
     /**
      * @param lunarShort 挂历式的短写法：初一只写月（「八月」），其余只写日（「十五」）
-     * @param lunarFull  完整写法（「八月十五」），浮层和语音播报用
+     * @param lunarFull  完整写法（「八月十五」），浮层用
      */
     class Info(
         val lunarShort: String,
@@ -75,7 +76,7 @@ object Lunar {
     /** 只给单元测试用：距离农历表基准日（1900-01-31）的天数。 */
     internal fun debugOffset(y: Int, m: Int, d: Int): Long = daysFromCivil(y, m, d) - BASE_1900_01_31
 
-    private class LunarDate(val month: Int, val day: Int, val leap: Boolean)
+    private class LunarDate(val month: Int, val day: Int, val leap: Boolean, val year: Int)
 
     /**
      * 天数基准：1900-01-31。
@@ -106,7 +107,7 @@ object Lunar {
             gc.get(Calendar.DAY_OF_MONTH),
         ) - BASE_1900_01_31
 
-        if (offset < 0) return LunarDate(1, 1, false) // 表范围之外，防御
+        if (offset < 0) return LunarDate(1, 1, false, 1900) // 表范围之外，防御
         var remaining = offset.toInt()
 
         // 年循环沿用农历表的标准约定：offset 用「剩余天数」语义，循环退出后回退一年。
@@ -156,7 +157,7 @@ object Lunar {
             lunarMonth--
         }
 
-        return LunarDate(lunarMonth.coerceIn(1, 12), remaining + 1, isLeap)
+        return LunarDate(lunarMonth.coerceIn(1, 12), remaining + 1, isLeap, lunarYear)
     }
 
     private fun lunarYearDays(y: Int): Int {
@@ -194,6 +195,9 @@ object Lunar {
         }
         // 农历节日：用换算出的月和日判断，不要用显示文案，初一的文案里没有日子
         if (lunar.leap) return null
+        // 除夕：腊月最后一天（29 或 30 天都可能），与下面的 12 to 8 / 12 to 23 不冲突。
+        // 用农历年判断：跨公历年时农历年与公历年不一定相同。
+        if (lunar.month == 12 && lunar.day == monthDays(lunar.year, 12)) return "除夕"
         return when (lunar.month to lunar.day) {
             1 to 1 -> "春节"
             1 to 15 -> "元宵"
@@ -212,32 +216,42 @@ object Lunar {
     fun termOf(gc: GregorianCalendar): String? {
         val year = gc.get(Calendar.YEAR)
         val doy = gc.get(Calendar.DAY_OF_YEAR)
+        val days = termDaysOf(year)
         for (i in TERMS.indices) {
-            val t = termDay(year, i)
-            if (t.year == year && t.dayOfYear == doy) return TERMS[i]
+            if (days[i] == doy) return TERMS[i]
         }
         return null
     }
 
-    private class DayOfYear(val year: Int, val dayOfYear: Int)
+    /** 每年 24 个节气在公历中的 dayOfYear；按年缓存。 */
+    private val TERM_CACHE = ConcurrentHashMap<Int, IntArray>()
 
     /**
-     * 第 [index] 个节气（0 = 小寒）在某年落在哪一天（北京时间）。
+     * 一次线性递推算出整年 24 个节气。
      *
-     * 逐个节气递推，不用「一年中的固定第几天」当猜测值：
-     * 那种猜测在年尾会偏出十几天，牛顿迭代遇到 ±180° 的环绕就会收敛到隔壁节气。
-     * 这里每个节气的初值都是上一个节气的解 + 15.2 天，与真值相差不到一天，
+     * 老实现 [termOf] 对每个节气都从 1 月 6 日重新递推，一天查一次就是
+     * 1+2+…+24 ≈ 300 次牛顿迭代；现在第一个节气算一次，剩下 23 个沿着
+     * 上一个节气的解 +15.2 天继续求解，总共 24 步，且结果按年缓存。
+     *
+     * 不用「一年中的固定第几天」当猜测值：那种猜测在年尾会偏出十几天，
+     * 牛顿迭代遇到 ±180° 的环绕就会收敛到隔壁节气。这里初值与真值相差不到一天，
      * 再用二分法夹逼到时刻，必定落在正确的节气上。
      */
-    private fun termDay(year: Int, index: Int): DayOfYear {
-        var jd = julianDay(year, 1, 6)
-        for (i in 0 until index) {
-            jd = solveTerm(jd + 15.2, (285.0 + (i + 1) * 15.0) % 360.0)
-        }
-        if (index == 0) jd = solveTerm(jd, 285.0)
+    private fun termDaysOf(year: Int): IntArray = TERM_CACHE.getOrPut(year) {
+        val days = IntArray(TERMS.size)
+        val jan6 = julianDay(year, 1, 6)
 
-        val (y, mo, d) = julianToDate(jd + 8.0 / 24.0) // 北京时间
-        return DayOfYear(y, dayOfYear(y, mo, d))
+        var jd = solveTerm(jan6, 285.0)
+        val first = julianToDate(jd + 8.0 / 24.0)
+        days[0] = dayOfYear(first.first, first.second, first.third)
+
+        var chain = jan6
+        for (i in 1 until TERMS.size) {
+            chain = solveTerm(chain + 15.2, (285.0 + i * 15.0) % 360.0)
+            val (y, mo, d) = julianToDate(chain + 8.0 / 24.0)
+            days[i] = dayOfYear(y, mo, d)
+        }
+        days
     }
 
     /**

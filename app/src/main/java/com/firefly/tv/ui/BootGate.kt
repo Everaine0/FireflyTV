@@ -94,7 +94,7 @@ object BootGate {
     /**
      * 故障页要说话时，开机页现在该不该让位。
      *
-     * @param retryable 这个故障会不会自动重试（见 MainActivity.showFault 的 retry 参数）
+     * @param retryable 这个故障会不会自动重试（见 PlaybackController.showFault 的 retry 参数）
      * @param transientFaults 开机页显示期间已经挡下的可重试故障批次数（含这一批）
      */
     fun yieldsToFault(retryable: Boolean, transientFaults: Int): Boolean =

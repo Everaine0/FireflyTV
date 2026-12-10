@@ -160,6 +160,23 @@ class MoovChunkOffsetPatchTest {
         return concat(listOf(ftyp, free, mdat, moov))
     }
 
+    /** 造一个 stco 里带任意（可能超出 32 位）偏移的 mp4。 */
+    private fun buildMp4WithStcoOffsets(offsets: List<Long>): ByteArray {
+        val ftyp = box("ftyp", ByteArray(20) { it.toByte() })
+        val free = box("free", ByteArray(0))
+        val mdat = box("mdat", ByteArray(64))
+
+        val table = ByteArray(16 + offsets.size * 4)
+        putU32(table, 0, table.size.toLong())
+        "stco".forEachIndexed { i, c -> table[4 + i] = c.code.toByte() }
+        putU32(table, 8, 0)
+        putU32(table, 12, offsets.size.toLong())
+        offsets.forEachIndexed { i, v -> putU32(table, 16 + 4 * i, v) }
+
+        val moov = box("moov", box("trak", box("mdia", box("minf", box("stbl", table)))))
+        return concat(listOf(ftyp, free, mdat, moov))
+    }
+
     private fun moovSizeOf(data: ByteArray): Int {
         var pos = 0
         while (pos + 8 <= data.size) {
@@ -301,6 +318,25 @@ class MoovChunkOffsetPatchTest {
                 String(relocated.view, (old + deltas.first()).toInt(), 6, Charsets.US_ASCII),
             )
         }
+    }
+
+    // ---- stco：32 位无符号上限保护 ----
+
+    @Test
+    fun `stco 偏移超过32位上限时整表放弃改写`() {
+        // 加完增量会越过 0xFFFFFFFF 的表必须原样返回：
+        // 32 位偏移悄悄回绕会让播放器读到完全错误的位置，比不改写更糟。
+        val max = 0xFFFFFFFFL
+        val data = buildMp4WithStcoOffsets(listOf(max, 100L))
+        val original = originalMoovOf(data)
+        val stcoOff = findBox(original, "stco")
+        assertTrue("测试样本里应该有 stco", stcoOff >= 0)
+
+        val patched = relocate(data).moov
+
+        assertEquals("溢出项必须保持原值", max, readU32(patched, stcoOff + 16))
+        assertEquals("同一张表里其它项也不能被部分改写", 100L, readU32(patched, stcoOff + 20))
+        assertEquals("entry_count 不能被改", 2L, readU32(patched, stcoOff + 12))
     }
 
     @Test

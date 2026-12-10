@@ -1,6 +1,7 @@
 package com.firefly.tv.player
 
 import com.firefly.tv.core.Config
+import com.firefly.tv.smb.SmbClient
 import com.firefly.tv.smb.SmbStore
 import java.io.Closeable
 import java.io.RandomAccessFile
@@ -18,10 +19,33 @@ interface RandomAccessSource : Closeable {
     fun read(offset: Long, buf: ByteArray, bufOffset: Int, len: Int): Int
 }
 
-/** SMB 上的文件。不在这里做断线重试：由播放器报错、界面走故障页。 */
+/**
+ * SMB 上的文件。**自己拥有一条 SmbClient 连接**，不走 [SmbStore] 的单例锁：
+ * 后台扫描/列目录失败时只会丢掉扫描那条连接，绝不会把正在播放的视频句柄一起关掉；
+ * 起播打开文件也不会和 Scanner 抢 [SmbStore] 的锁。不在这里做断线重试：
+ * 由播放器报错、界面走故障页。
+ */
 class SmbRandomAccessSource(cfg: Config.Smb, relativePath: String) : RandomAccessSource {
 
-    private val handle = SmbStore.with(cfg) { it.open(relativePath) }
+    private var client = SmbClient(cfg)
+
+    private val handle: SmbClient.Handle = try {
+        client.open(relativePath)
+    } catch (t: Throwable) {
+        // 新建的 SmbClient 基本不会撞上死会话；真撞上（NAS 刚重启）就换一条再开一次。
+        if (!SmbStore.isSessionGone(t)) {
+            runCatching { client.close() }
+            throw t
+        }
+        runCatching { client.close() }
+        client = SmbClient(cfg)
+        try {
+            client.open(relativePath)
+        } catch (retry: Throwable) {
+            runCatching { client.close() }
+            throw retry
+        }
+    }
 
     override val size: Long get() = handle.size
 
@@ -30,6 +54,7 @@ class SmbRandomAccessSource(cfg: Config.Smb, relativePath: String) : RandomAcces
 
     override fun close() {
         runCatching { handle.close() }
+        runCatching { client.close() }
     }
 }
 
