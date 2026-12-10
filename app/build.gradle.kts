@@ -56,8 +56,8 @@ android {
         // 都判断不了 —— 而这台电视上没有 adb，问不到别的。
         //
         // 版本号在电视上**看得见**：诊断页标题、配置页底部（见 DiagScreen / ConfigServer）。
-        versionCode = 11
-        versionName = "2.0.0-rc1"
+        versionCode = 12
+        versionName = "2.0.0-rc2"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
