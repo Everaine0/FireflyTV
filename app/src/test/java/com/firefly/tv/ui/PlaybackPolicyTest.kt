@@ -39,6 +39,31 @@ class PlaybackPolicyTest {
     }
 
     @Test
+    fun `静音键也属于音量键`() {
+        // 有些遥控器的系统静音走 KEYCODE_MUTE，和 KEYCODE_VOLUME_MUTE 不是同一个值；
+        // 只认后者的话，老人按静音键会被应用吃掉，以为电视坏了。
+        assertTrue(PlaybackController.isVolumeKey(KeyEvent.KEYCODE_MUTE))
+        assertTrue(PlaybackController.isVolumeKey(KeyEvent.KEYCODE_VOLUME_MUTE))
+    }
+
+    @Test
+    fun `直播重连提示只在直播且不在配置页时上屏`() {
+        assertTrue(PlaybackController.shouldShowLiveRetry(configShowing = false, live = true))
+        // 配置页盖着：提示不能穿透到维护页面上
+        assertFalse(PlaybackController.shouldShowLiveRetry(configShowing = true, live = true))
+        // 已经不是直播了（切走）：迟到的重连提示必须丢掉
+        assertFalse(PlaybackController.shouldShowLiveRetry(configShowing = false, live = false))
+        assertFalse(PlaybackController.shouldShowLiveRetry(configShowing = true, live = false))
+    }
+
+    @Test
+    fun `起播超时文案区分直播与点播`() {
+        // 直播不能叫用户「换下一个」，那听起来像应用自己在换台
+        assertEquals("这个频道暂时看不了，正在重试", PlaybackController.stallFaultMessage(live = true))
+        assertEquals("这个视频打不开，正在换下一个", PlaybackController.stallFaultMessage(live = false))
+    }
+
+    @Test
     fun `方向键与设置信息键分类正确`() {
         for (key in intArrayOf(
             KeyEvent.KEYCODE_DPAD_LEFT,

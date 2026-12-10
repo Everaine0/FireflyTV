@@ -25,6 +25,15 @@ class MediaRepository(private val context: Context) {
     @Volatile
     private var cache: LibraryCache.Snapshot? = null
 
+    /**
+     * shutdown() 之后永久为 true。
+     *
+     * 退出时队列里还排着扫描/天气/音频探测：它们会接着走 SMB，并把结果写回配置
+     * 或回调界面（Activity 已经没了）。所有 IO 回调开头都先看它。
+     */
+    @Volatile
+    private var dead = false
+
     /** 每次列库 +1：旧扫描回来时对不上就丢弃，免得覆盖新结果。 */
     private val libraryScanGeneration = java.util.concurrent.atomic.AtomicLong(0L)
 
@@ -33,6 +42,7 @@ class MediaRepository(private val context: Context) {
 
     fun preloadCache() {
         ioHandler.post {
+            if (dead) return@post
             if (cache == null) cache = readCache()
         }
     }
@@ -72,30 +82,32 @@ class MediaRepository(private val context: Context) {
     ) {
         val callGen = cacheGeneration.get()
         ioHandler.post {
+            if (dead) return@post
             if (callGen != cacheGeneration.get()) return@post
             if (cache == null) cache = readCache()
             val gen = libraryScanGeneration.incrementAndGet()
             val cachedLibs = cache?.libraries.orEmpty()
             val usedCache = cachedLibs.isNotEmpty()
             if (usedCache) {
-                main.post { if (gen == libraryScanGeneration.get()) onCached(cachedLibs) }
+                main.post { if (!dead && gen == libraryScanGeneration.get()) onCached(cachedLibs) }
             }
 
             val scan = Runnable {
+                if (dead) return@Runnable
                 if (gen != libraryScanGeneration.get()) return@Runnable
                 try {
                     val libs = Scanner.libraries(cfg)
-                    if (gen != libraryScanGeneration.get() || callGen != cacheGeneration.get()) return@Runnable
+                    if (dead || gen != libraryScanGeneration.get() || callGen != cacheGeneration.get()) return@Runnable
                     commitCache(LibraryCache.withLibraries(cache, libs))
                     main.post {
-                        if (gen == libraryScanGeneration.get()) onFresh(libs, usedCache)
+                        if (!dead && gen == libraryScanGeneration.get()) onFresh(libs, usedCache)
                     }
                 } catch (t: Throwable) {
-                    if (gen != libraryScanGeneration.get()) return@Runnable
+                    if (dead || gen != libraryScanGeneration.get()) return@Runnable
                     runCatching { SmbStore.drop() }
                     Log.w(TAG, "列库失败：${t.javaClass.simpleName}: ${t.message}")
                     main.post {
-                        if (gen == libraryScanGeneration.get()) onError(t, usedCache)
+                        if (!dead && gen == libraryScanGeneration.get()) onError(t, usedCache)
                     }
                 }
             }
@@ -121,16 +133,17 @@ class MediaRepository(private val context: Context) {
     ) {
         val callGen = cacheGeneration.get()
         ioHandler.post {
+            if (dead) return@post
             if (callGen != cacheGeneration.get()) return@post
             try {
                 val list = Scanner.shows(cfg, lib)
-                if (callGen != cacheGeneration.get()) return@post
+                if (dead || callGen != cacheGeneration.get()) return@post
                 val base = cache ?: LibraryCache.withLibraries(null, fallbackLibraries)
                 commitCache(LibraryCache.withShows(base, lib.name, list))
-                main.post { onFresh(list) }
+                main.post { if (!dead) onFresh(list) }
             } catch (t: Throwable) {
                 Log.w(TAG, "列剧失败《${lib.name}》：${t.javaClass.simpleName}: ${t.message}")
-                main.post { onError(t) }
+                main.post { if (!dead) onError(t) }
             }
         }
     }
@@ -144,16 +157,17 @@ class MediaRepository(private val context: Context) {
     ) {
         val callGen = cacheGeneration.get()
         ioHandler.post {
+            if (dead) return@post
             if (callGen != cacheGeneration.get()) return@post
             try {
                 val eps = Scanner.episodesDetailed(cfg, lib, show)
-                if (callGen != cacheGeneration.get()) return@post
+                if (dead || callGen != cacheGeneration.get()) return@post
                 val base = cache ?: LibraryCache.withLibraries(null, emptyList())
                 commitCache(LibraryCache.withEpisodes(base, lib.name, show, eps.names, eps.byContent))
-                main.post { onFresh(eps) }
+                main.post { if (!dead) onFresh(eps) }
             } catch (t: Throwable) {
                 Log.w(TAG, "列集失败《$show》：${t.javaClass.simpleName}: ${t.message}")
-                main.post { onError(t) }
+                main.post { if (!dead) onError(t) }
             }
         }
     }
@@ -166,16 +180,17 @@ class MediaRepository(private val context: Context) {
     ) {
         val callGen = cacheGeneration.get()
         ioHandler.post {
+            if (dead) return@post
             if (callGen != cacheGeneration.get()) return@post
             try {
                 val list = LiveSource.channels(cfg, lib)
-                if (callGen != cacheGeneration.get()) return@post
+                if (dead || callGen != cacheGeneration.get()) return@post
                 val base = cache ?: LibraryCache.withLibraries(null, emptyList())
                 commitCache(LibraryCache.withChannels(base, lib.name, list))
-                main.post { onFresh(list) }
+                main.post { if (!dead) onFresh(list) }
             } catch (t: Throwable) {
                 Log.w(TAG, "列频道失败《${lib.name}》：${t.javaClass.simpleName}: ${t.message}")
-                main.post { onError(t) }
+                main.post { if (!dead) onError(t) }
             }
         }
     }
@@ -183,27 +198,33 @@ class MediaRepository(private val context: Context) {
     /** 起播后读 1MB 判断音频；读不到就静默跳过。 */
     fun checkAudio(cfg: Config.Smb, path: String, onWarning: (String) -> Unit) {
         ioHandler.post {
+            if (dead) return@post
             val head = runCatching { SmbStore.with(cfg) { it.head(path, PROBE_BYTES) } }.getOrNull()
                 ?: return@post
             val verdict = AudioSupport.probeFor(PlaybackMode.Kind.ON_DEMAND, head)
             Log.i(TAG, "checkAudio head=${head.size}B 判定=${verdict.codec} 提示=${verdict.warning}")
-            verdict.warning?.let { warning -> main.post { onWarning(warning) } }
+            verdict.warning?.let { warning -> main.post { if (!dead) onWarning(warning) } }
         }
     }
 
     fun fetchWeather(cfg: Config.Weather, onResult: (WeatherClient.Now?) -> Unit) {
         ioHandler.post {
+            if (dead) return@post
             val result = runCatching { WeatherClient.fetch(cfg) }
             if (result.isFailure) {
                 Log.w(TAG, "天气获取失败：${result.exceptionOrNull()?.message}")
             }
-            main.post { onResult(result.getOrNull()) }
+            main.post { if (!dead) onResult(result.getOrNull()) }
         }
     }
 
     /** 退出时先排一次 SMB 收尾，再让线程自己退出（不在主线程做网络关闭）。 */
     fun shutdown() {
-        ioHandler.post { runCatching { SmbStore.shutdown() } }
+        dead = true
+        main.removeCallbacksAndMessages(null)
+        // ⚠️ 用 drop() 而不是 shutdown()：SMBClient 是全进程共享的，
+        // Activity 重建（或与 engine.shutdown() 并行）时关掉它会让播放器那条连接也一起废掉。
+        ioHandler.post { runCatching { SmbStore.drop() } }
         ioThread.quitSafely()
     }
 

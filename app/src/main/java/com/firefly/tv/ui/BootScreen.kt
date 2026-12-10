@@ -250,6 +250,15 @@ class BootScreen(context: Context) : FrameLayout(context) {
     }
 
     private fun build() {
+        // 字段子 View 必须先离开旧父容器：旧的 middle/guide 是局部容器，
+        // removeAllViews() 不会把字段从它们身上解下来，再 addView 会抛
+        // "child already has a parent"。build() 可能因切显示模式反复调用。
+        remote.detachFromParent()
+        guide.detachFromParent()
+        status.detachFromParent()
+        bar.detachFromParent()
+        note.detachFromParent()
+
         removeAllViews()
         content.removeAllViews()
         bottom.removeAllViews()
@@ -414,8 +423,8 @@ class BootScreen(context: Context) : FrameLayout(context) {
             typeface = Typeface.DEFAULT_BOLD
         }
         private val shadow = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0x33000000 }
-        private val ir = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0x2A3A50 }
-        private val bottomPill = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0x2A3A50 }
+        private val ir = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xFF2A3A50.toInt() }
+        private val bottomPill = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xFF2A3A50.toInt() }
 
         // 20Hz 重绘：所有几何对象只分配一次，onDraw 里只 set 不 new。
         private val bodyRect = RectF()

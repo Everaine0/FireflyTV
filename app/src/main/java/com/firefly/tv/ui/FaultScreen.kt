@@ -37,6 +37,9 @@ class FaultScreen(context: Context) : FrameLayout(context) {
 
     /** 每次显示都对一遍缩放（电视可能中途切了显示模式，见 [Ui]）。 */
     private fun build() {
+        // message 是字段，先离开旧 col（局部容器），否则 addView 到新 col 会抛
+        // "child already has a parent"。
+        message.detachFromParent()
         removeAllViews()
         ui.text(message, 34f)
 

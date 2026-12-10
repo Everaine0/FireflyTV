@@ -223,8 +223,10 @@ object Lunar {
         return null
     }
 
-    /** 每年 24 个节气在公历中的 dayOfYear；按年缓存。 */
-    private val TERM_CACHE = ConcurrentHashMap<Int, IntArray>()
+    /** 一年 24 个节气：公历 dayOfYear（展示用）与求解出的儒略日（给单测验证精度）。 */
+    private class TermYear(val days: IntArray, val jds: DoubleArray)
+
+    private val TERM_CACHE = ConcurrentHashMap<Int, TermYear>()
 
     /**
      * 一次线性递推算出整年 24 个节气。
@@ -236,23 +238,47 @@ object Lunar {
      * 不用「一年中的固定第几天」当猜测值：那种猜测在年尾会偏出十几天，
      * 牛顿迭代遇到 ±180° 的环绕就会收敛到隔壁节气。这里初值与真值相差不到一天，
      * 再用二分法夹逼到时刻，必定落在正确的节气上。
+     *
+     * 儒略日一起缓存：它不影响显示，但能直接验证二分是否真的收敛到精确时刻。
      */
-    private fun termDaysOf(year: Int): IntArray = TERM_CACHE.getOrPut(year) {
+    private fun termYearOf(year: Int): TermYear = TERM_CACHE.getOrPut(year) { computeTermYear(year) }
+
+    private fun computeTermYear(year: Int): TermYear {
         val days = IntArray(TERMS.size)
+        val jds = DoubleArray(TERMS.size)
         val jan6 = julianDay(year, 1, 6)
 
-        var jd = solveTerm(jan6, 285.0)
+        var jd = solveTerm(jan6, termTargetLon(0))
+        jds[0] = jd
         val first = julianToDate(jd + 8.0 / 24.0)
         days[0] = dayOfYear(first.first, first.second, first.third)
 
         var chain = jan6
         for (i in 1 until TERMS.size) {
-            chain = solveTerm(chain + 15.2, (285.0 + i * 15.0) % 360.0)
+            chain = solveTerm(chain + 15.2, termTargetLon(i))
+            jds[i] = chain
             val (y, mo, d) = julianToDate(chain + 8.0 / 24.0)
             days[i] = dayOfYear(y, mo, d)
         }
-        days
+        return TermYear(days, jds)
     }
+
+    private fun termDaysOf(year: Int): IntArray = termYearOf(year).days
+
+    /** 第 [index] 个节气对应的太阳黄经：小寒 285°，之后每个 +15°。 */
+    private fun termTargetLon(index: Int): Double = (285.0 + index * 15.0) % 360.0
+
+    /** 只给单元测试用：某个节气求解出的儒略日，用来验证二分收敛到精确时刻。 */
+    internal fun debugTermJd(year: Int, index: Int): Double = termYearOf(year).jds[index]
+
+    /**
+     * 只给单元测试用：求解出的时刻与目标黄经还差多少度（绝对值）。
+     *
+     * 这就是「二分有没有真的收紧」的度量：正确的解上它约为 0；
+     * 若夹逼方向写反、停在边界上，会残留约 0.01° 量级的偏差。
+     */
+    internal fun debugTermResidualDeg(year: Int, index: Int): Double =
+        kotlin.math.abs(longitudeDiff(termYearOf(year).jds[index], termTargetLon(index)))
 
     /**
      * 求太阳视黄经等于 [targetLon] 的时刻（儒略日）。
@@ -267,11 +293,14 @@ object Lunar {
         // 夹逼区间取 ±4 天：一个节气间隔约 15.2 天，±4 天足以覆盖初值误差且不会跨到隔壁
         var lo = jd - 4.0
         var hi = jd + 4.0
-        if (longitudeDiff(lo, targetLon) > 0) lo = jd - 0.01
-        if (longitudeDiff(hi, targetLon) < 0) hi = jd + 0.01
+        // longitudeDiff = target - lambda，随 jd 递增而**递减**：
+        // lo（较早）应 > 0，hi（较晚）应 < 0。方向反过来就会把区间收成 0.01 天，
+        // 二分还会朝着端点发散（结果偏十几分钟甚至跨天）。
+        if (longitudeDiff(lo, targetLon) < 0) lo = jd - 0.01
+        if (longitudeDiff(hi, targetLon) > 0) hi = jd + 0.01
         repeat(40) {
             val mid = (lo + hi) / 2.0
-            if (longitudeDiff(mid, targetLon) < 0) lo = mid else hi = mid
+            if (longitudeDiff(mid, targetLon) > 0) lo = mid else hi = mid
         }
         return (lo + hi) / 2.0
     }

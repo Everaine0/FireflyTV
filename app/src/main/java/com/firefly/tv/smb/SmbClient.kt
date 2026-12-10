@@ -364,7 +364,11 @@ object SmbStore {
         // smbj 的 API 异常：只有"会话/文件已经失效"那一族才值得重连，
         // 其余（权限不足、路径不存在）重连也没用，应该原样报给用户。
         val status = runCatching {
-            val m = e.javaClass.methods.firstOrNull { it.name == "getStatus" && it.parameterCount == 0 }
+            // ⚠️ 用 parameterTypes.isEmpty() 而不是 parameterCount：
+            // Executable.getParameterCount() 是 API 26+，Android 5.1（API 22）上
+            // 会抛 NoSuchMethodError，被 runCatching 吞掉后这里就永远拿不到状态，
+            // 等于「按类型判会话失效」整条失效。
+            val m = e.javaClass.methods.firstOrNull { it.name == "getStatus" && it.parameterTypes.isEmpty() }
             m?.invoke(e)?.toString().orEmpty()
         }.getOrDefault("")
         return when {

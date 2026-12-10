@@ -43,6 +43,10 @@ class HudView(context: Context) : FrameLayout(context) {
     }
 
     private fun build() {
+        // title/subtitle 是字段，先离开旧 col（局部容器）再重建，
+        // 否则 addView 到新 col 会抛 "child already has a parent"。
+        title.detachFromParent()
+        subtitle.detachFromParent()
         removeAllViews()
         row.removeAllViews()
 
